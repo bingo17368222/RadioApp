@@ -994,6 +994,62 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
                 <TextView
+                    android:id="@+id/btn_export_db"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="导出数据库"
+                    android:textColor="?attr/appAccent"
+                    android:textSize="16sp"
+                    android:padding="12dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="将播放记录、字幕、分段、指纹等数据备份为一个数据库文件"
+                    android:textColor="?attr/appTextSecondary"
+                    android:textSize="12sp"
+                    android:paddingStart="12dp"
+                    android:paddingBottom="4dp" />
+            </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="?attr/appDivider" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+                <TextView
+                    android:id="@+id/btn_import_db"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="导入数据库"
+                    android:textColor="?attr/appAccent"
+                    android:textSize="16sp"
+                    android:padding="12dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="用备份文件覆盖当前数据库，导入后需重启应用生效"
+                    android:textColor="?attr/appTextSecondary"
+                    android:textSize="12sp"
+                    android:paddingStart="12dp"
+                    android:paddingBottom="4dp" />
+            </LinearLayout>
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="?attr/appDivider" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+                <TextView
                     android:id="@+id/tv_launcher_icon"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

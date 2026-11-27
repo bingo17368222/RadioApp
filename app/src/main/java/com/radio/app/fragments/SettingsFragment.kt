@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.LayoutInflater
@@ -16,6 +17,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import com.radio.app.R
 import com.radio.app.activities.DislikedEpisodesActivity
@@ -42,6 +44,15 @@ class SettingsFragment : Fragment() {
     private val whisperModelDirs = mutableMapOf<String, String>()  // label → directory name
     private var audioTrack: android.media.AudioTrack? = null
     @Volatile private var pcmPlaybackActive = false
+
+    // v3.2.80: 数据库导出/导入（SAF 文件选择器，无需存储权限）
+    private val exportDbLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri -> if (uri != null) doExportDatabase(uri) }
+
+    private val importDbLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) confirmImportDatabase(uri) }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -491,7 +502,91 @@ class SettingsFragment : Fragment() {
         binding.tvLauncherIcon.setOnClickListener {
             showLauncherIconDialog()
         }
+        // v3.2.80: 数据库导出/导入
+        binding.btnExportDb.setOnClickListener {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
+            exportDbLauncher.launch("radio_app_backup_$stamp.db")
+        }
+        binding.btnImportDb.setOnClickListener {
+            importDbLauncher.launch(arrayOf("*/*"))
+        }
         updateLauncherIconDesc()
+    }
+
+    // ===== v3.2.80: 数据库导出/导入 =====
+    private fun doExportDatabase(uri: Uri) {
+        val ctx = context ?: return
+        Toast.makeText(ctx, "正在导出数据库...", Toast.LENGTH_SHORT).show()
+        Thread {
+            var err: String? = null
+            try {
+                val out = ctx.contentResolver.openOutputStream(uri, "w")
+                if (out == null) {
+                    err = "无法打开目标文件"
+                } else {
+                    out.use { com.radio.app.database.RadioDatabaseHelper.exportTo(ctx, it) }
+                }
+            } catch (e: Exception) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+            val message = if (err == null) "数据库导出成功" else "导出失败: $err"
+            activity?.runOnUiThread {
+                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun confirmImportDatabase(uri: Uri) {
+        val ctx = context ?: return
+        AlertDialog.Builder(ctx)
+            .setTitle("导入数据库")
+            .setMessage("将用所选备份覆盖当前数据库（播放记录、字幕、分段、指纹等），当前数据会丢失且不可撤销。\n\n建议先等待正在进行的分段、字幕任务结束。是否继续？")
+            .setPositiveButton("导入") { _, _ -> doImportDatabase(uri) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doImportDatabase(uri: Uri) {
+        val ctx = context ?: return
+        Toast.makeText(ctx, "正在导入数据库...", Toast.LENGTH_SHORT).show()
+        Thread {
+            var err: String? = null
+            try {
+                val input = ctx.contentResolver.openInputStream(uri)
+                if (input == null) {
+                    err = "无法读取所选文件"
+                } else {
+                    input.use { err = com.radio.app.database.RadioDatabaseHelper.importFrom(ctx, it) }
+                }
+            } catch (e: Exception) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+            val message = err ?: "数据库导入成功"
+            activity?.runOnUiThread {
+                if (err == null) {
+                    AlertDialog.Builder(ctx)
+                        .setTitle("导入成功")
+                        .setMessage("数据库已恢复，重启应用后生效。")
+                        .setPositiveButton("立即重启") { _, _ -> restartApp() }
+                        .setNegativeButton("稍后", null)
+                        .show()
+                } else {
+                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun restartApp() {
+        val ctx = context ?: return
+        try {
+            val intent = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                ctx.startActivity(intent)
+            }
+        } catch (_: Exception) {}
+        Runtime.getRuntime().exit(0)
     }
 
     // ===== v3.2.57: 可切换桌面图标 =====

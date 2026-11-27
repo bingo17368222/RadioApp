@@ -69,6 +69,90 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         fun getInstance(context: Context): RadioDatabaseHelper {
             return instance ?: RadioDatabaseHelper(context.applicationContext).also { instance = it }
         }
+
+        // v3.2.80: 数据库导出/导入
+        private const val SQLITE_HEADER = "SQLite format 3\u0000"
+
+        /**
+         * v3.2.80: 导出主数据库到输出流。
+         * 先做 WAL checkpoint(TRUNCATE)，把 WAL 内容合并回主库文件，保证导出的单文件完整可恢复。
+         * 调用方负责关闭输出流。
+         */
+        @Synchronized
+        fun exportTo(context: Context, out: java.io.OutputStream) {
+            val helper = instance ?: getInstance(context)
+            val db = helper.writableDatabase
+            try {
+                db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)?.use { c -> c.moveToFirst() }
+            } catch (e: Exception) {
+                Log.w("RadioDatabaseHelper", "export checkpoint failed: ${e.message}")
+            }
+            val dbFile = context.getDatabasePath(DATABASE_NAME)
+            dbFile.inputStream().use { it.copyTo(out) }
+        }
+
+        /**
+         * v3.2.80: 从输入流恢复主数据库（覆盖当前库）。
+         * 返回 null 表示成功，否则返回中文失败原因。
+         * 流程：复制到临时文件 → 校验 SQLite 文件头 → 校验是本应用的库 →
+         * 暂存到同目录 → 关闭当前实例并删除旧库/WAL → 原子改名就位。
+         * 下一次访问数据库时会自动重新打开新库，并按 user_version 执行必要的升级。
+         */
+        @Synchronized
+        fun importFrom(context: Context, input: java.io.InputStream): String? {
+            val helper = instance ?: getInstance(context)
+            val dbFile = context.getDatabasePath(DATABASE_NAME)
+            val tempFile = java.io.File(context.cacheDir, "db_import_temp")
+            val stagingFile = java.io.File(dbFile.path + ".importnew")
+            try {
+                tempFile.outputStream().use { input.copyTo(it) }
+                if (tempFile.length() < 100) return "文件为空或过小"
+                val header = ByteArray(16)
+                java.io.FileInputStream(tempFile).use { it.read(header) }
+                if (String(header, Charsets.US_ASCII) != SQLITE_HEADER) {
+                    return "不是有效的数据库文件"
+                }
+                // 校验确实是本应用的库（至少包含一张核心表），避免误导入其他应用的 SQLite 文件
+                var tableCount = 0
+                try {
+                    android.database.sqlite.SQLiteDatabase.openDatabase(
+                        tempFile.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+                    ).use { tmp ->
+                        val c = tmp.rawQuery(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN " +
+                                "('play_progress','episode_info','transcripts','voice_segments_ai')", null
+                        )
+                        c.use { cur -> if (cur.moveToFirst()) tableCount = cur.getInt(0) }
+                    }
+                } catch (e: Exception) {
+                    return "数据库无法读取: ${e.message}"
+                }
+                if (tableCount == 0) return "不是本应用的数据库备份"
+                // 先暂存到目标同目录，再关闭旧库并改名，避免中途失败损坏现有数据
+                tempFile.copyTo(stagingFile, overwrite = true)
+                helper.close()
+                for (suffix in arrayOf("", "-wal", "-shm", "-journal")) {
+                    val f = java.io.File(dbFile.path + suffix)
+                    if (f.exists()) f.delete()
+                }
+                dbFile.parentFile?.mkdirs()
+                if (!stagingFile.renameTo(dbFile)) {
+                    stagingFile.delete()
+                    return "写入数据库文件失败"
+                }
+                return null
+            } catch (e: Exception) {
+                stagingFile.delete()
+                return "导入失败: ${e.message}"
+            } finally {
+                tempFile.delete()
+            }
+        }
+    }
+
+    // v3.2.80: 导入更高版本的备份时不再抛异常崩溃（保持备份自带的表结构，老代码按列缺失容错读取）
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        Log.i("RadioDatabaseHelper", "onDowngrade: keep imported schema v$oldVersion (app expects v$newVersion)")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
