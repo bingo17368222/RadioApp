@@ -279,6 +279,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     // v2.4.182: Offload log writes to a background thread so notification/segment buttons
     // don't block the main thread with synchronous file I/O.
     private val logExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    // v3.2.82-fix: 专用 seek 线程。ExoPlayer.seekTo 会等待 playback 线程的 playerLock
+    // （3 小时大文件解析 + 磁盘 IO 竞争时实测阻塞主线程 4.3 秒，叠加回调停摆 7.2 秒触发 ANR）。
+    // ExoPlayer 允许任意线程调用 seekTo，故把该调用移出主线程，UI 与消息循环不再被卡。
+    private val seekExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    // v3.2.82-fix: 最近一次 seek 时间戳，seek 后 5 秒内暂停预缓存下载（磁盘 IO 让路）。
+    @Volatile
+    private var lastSeekAtMs = 0L
     private var skipSeconds = 15
     private var errorRetryCount = 0
     private var isRetrying = false
@@ -851,8 +860,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                     Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: still seeking, actualPos=$actualPos < target-2000=${seekTargetPosition-2000}, keeping isSeekingToPosition=true")
                                 }
                                 player?.playWhenReady = true
-                                notifyNotification()
-                                startPositionSaver()
+                                // v3.2.82-fix: seek 回调里的通知刷新与定时器启动移出主线程。
+                                // 该回调在主线程执行，notifyNotification + startPositionSaver
+                                // 是第二次停摆（日志实测 2.9 秒）的来源，与 seekTo 等锁叠加超 ANR。
+                                seekExecutor.execute {
+                                    try {
+                                        notifyNotification()
+                                        startPositionSaver()
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "seek callback async notify failed: ${e.message}")
+                                    }
+                                }
                             } else {
                                 safeUpdatePosition(actualPos)
                             }
@@ -897,7 +915,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         seekTargetPosition = pendingStartPosition
                                         authoritativePosition = pendingStartPosition
                                         maxKnownPosition = pendingStartPosition
-                                        player?.seekTo(pendingStartPosition)
+                                        // v3.2.82-fix: 与手动 seek 同理，恢复位置的 seekTo 也移出主线程，
+                                        // 大文件 STATE_READY 后的首次 seek 同样会等 playerLock 卡 UI。
+                                        val restorePos = pendingStartPosition
+                                        seekExecutor.execute {
+                                            try { player?.seekTo(restorePos) } catch (e: Exception) {
+                                                writeServiceLog("playback", " STATE_READY: restore seek failed: ${e.message}")
+                                            }
+                                        }
                                         positionRestoreRequested = false
                                         // v2.4.43: CRITICAL FIX - Clear pendingStartPosition!
                                         // Without this, saveCurrentPosition() was BLOCKED forever
@@ -1517,6 +1542,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      */
     private fun triggerPreCacheInternal(continueChain: Boolean = false) {
         val now = System.currentTimeMillis()
+        // v3.2.82-fix: seek 后 5 秒内不启动预缓存下载，让路磁盘 IO。
+        // 根因：seek 期间预缓存仍在下载（日志实测同刻下载 20 个节目），与大文件 seek 读取
+        // 争抢磁盘导致 playback 线程持 playerLock 更久，主线程 seekTo 等锁时间成倍放大。
+        if (now - lastSeekAtMs < 5_000) {
+            writePreCacheLog("triggerPreCache: paused (seek within ${now - lastSeekAtMs}ms)")
+            return
+        }
         if (!continueChain && now - lastPreCacheCheckTime < 120_000) {
             // [v2.2.6] Throttle: don't re-check within 2 minutes (was 30s, too frequent)
             return
@@ -4648,7 +4680,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             isSeekingToPosition = true
             lastPositionRestoreTime = System.currentTimeMillis()
             player?.playWhenReady = false  // Keep paused until seek completes
-            player?.seekTo(savedPos)
+            // v3.2.82-fix: 恢复位置的 seek 移出主线程（大文件 prepare 后首次 seek 会等 playerLock）
+            val restorePlayer = player
+            seekExecutor.execute { try { restorePlayer?.seekTo(savedPos) } catch (_: Exception) {} }
+            lastSeekAtMs = System.currentTimeMillis()
             Log.d(TAG, "Restored position: ${savedPos}ms, waiting for seek completion before play, will not save position for 5s")
             // v2.4.37: Reduced from 30s to 5s - 30s was blocking ALL position saves for
             // 30 seconds after starting playback, even for the 5-second auto-save.
@@ -5896,7 +5931,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (dur <= 0) return
         // v2.4.179: Manual seek breaks the segment-button chain.
         lastSegmentNavTarget = -1L
-        player?.seekTo((dur * pct).toLong())
+        // v3.2.82-fix: 进度条 seek 同样移出主线程（拖动进度条是"跳转进度卡顿"的主要入口）
+        val pctTarget = (dur * pct).toLong()
+        val pctPlayer = player
+        seekExecutor.execute { try { pctPlayer?.seekTo(pctTarget) } catch (_: Exception) {} }
         notifyNotification()
     }
 
@@ -5904,7 +5942,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (isLive || !prepared) return
         // v2.4.179: Manual seek breaks the segment-button chain.
         lastSegmentNavTarget = -1L
-        player?.seekTo((sec * 1000L).coerceAtLeast(0))
+        // v3.2.82-fix: 秒级跳转同样移出主线程
+        val secTarget = (sec * 1000L).coerceAtLeast(0)
+        val secPlayer = player
+        seekExecutor.execute { try { secPlayer?.seekTo(secTarget) } catch (_: Exception) {} }
         notifyNotification()
     }
 
@@ -6847,8 +6888,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             maxKnownPosition = pos
         }
         if (prepared && player != null) {
-            player?.seekTo(pos)
+            // v3.2.82-fix: player.seekTo 移到后台线程执行。
+            // 根因：seekTo 内部等待 playback 线程的 playerLock，大文件解析+磁盘IO竞争时
+            // 实测阻塞主线程 4.3 秒（playback.log），主线程每秒定时器全部停摆、合计 7.2 秒 → ANR。
+            val seekPlayer = player
+            seekExecutor.execute {
+                try { seekPlayer?.seekTo(pos) } catch (e: Exception) {
+                    writeServiceLog("playback", " seekTo: async seek failed: ${e.message}")
+                }
+            }
             writeServiceLog("playback", " seekTo: immediate seek to $pos (prepared=true)")
+            lastSeekAtMs = System.currentTimeMillis()
             // [v2.4.6] Save position immediately after seek to prevent loss on crash.
             // Previously position was only saved periodically while playing.
             // If the app crashes (e.g., Whisper OOM), the last seek position would be lost.
