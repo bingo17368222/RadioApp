@@ -1317,6 +1317,80 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         return deleted
     }
 
+    /**
+     * v3.2.81-fix: 清理"周末日期被构造版污染"的节目条目（问题2存量清理）。
+     * 污染机制：预缓存构造周日/周六节目时，标题从DB历史按时段反查（旧实现不看日期），
+     * 拿到工作日排班节目（如 1700_1900《下班路上-全城娱乐》），以 date=周末 落库。
+     * 判定：构造版特征（audio_url 含 /jmd_yyyyMMdd/）+ date 为周末 +
+     *       该电台下同标题从未在任何周末出现过（纯工作日排班）→ 删除。
+     */
+    fun cleanupMisdatedConstructedEpisodes(): Int {
+        var deleted = 0
+        try {
+            val db = readableDatabase
+            // 1) 统计每个电台每个标题出现过的星期集合
+            val titleDows = HashMap<String, HashMap<String, MutableSet<Int>>>()
+            val c1 = db.query(
+                TABLE_EPISODE_INFO, arrayOf("station_id", "title", "broadcast_at"),
+                null, null, null, null, null
+            )
+            while (c1.moveToNext()) {
+                val st = c1.getString(0) ?: continue
+                val ti = c1.getString(1) ?: continue
+                val dow = dayOfWeekOfDate((c1.getString(2) ?: "").take(10))
+                if (dow <= 0) continue
+                titleDows.getOrPut(st) { HashMap() }.getOrPut(ti) { HashSet() }.add(dow)
+            }
+            c1.close()
+            // 2) 找构造版 + 周末日期 + 纯工作日排班标题
+            val c2 = db.query(
+                TABLE_EPISODE_INFO, arrayOf("episode_id", "station_id", "title", "date"),
+                "audio_url LIKE ?", arrayOf("%/jmd_%"), null, null, null
+            )
+            val toDelete = mutableListOf<String>()
+            while (c2.moveToNext()) {
+                val id = c2.getString(0) ?: continue
+                val st = c2.getString(1) ?: continue
+                val ti = c2.getString(2) ?: continue
+                val date = c2.getString(3) ?: continue
+                val dow = dayOfWeekOfDate(date)
+                if (dow != java.util.Calendar.SATURDAY && dow != java.util.Calendar.SUNDAY) continue
+                val set = titleDows[st]?.get(ti) ?: continue
+                val everWeekend = set.any {
+                    it == java.util.Calendar.SATURDAY || it == java.util.Calendar.SUNDAY
+                }
+                if (!everWeekend) toDelete.add(id)
+            }
+            c2.close()
+            if (toDelete.isNotEmpty()) {
+                val wdb = writableDatabase
+                for (id in toDelete) {
+                    deleted += wdb.delete(TABLE_EPISODE_INFO, "episode_id = ?", arrayOf(id))
+                }
+                Log.i(
+                    "RadioDatabaseHelper",
+                    "cleanupMisdatedConstructedEpisodes: 删除 $deleted 条周末污染构造版: $toDelete"
+                )
+            }
+        } catch (e: Exception) {
+            Log.e("RadioDatabaseHelper", "cleanupMisdatedConstructedEpisodes failed: ${e.message}")
+        }
+        return deleted
+    }
+
+    /** 解析 yyyy-MM-dd 得到 Calendar.DAY_OF_WEEK（北京时间）；失败返回 -1。 */
+    private fun dayOfWeekOfDate(dateStr: String): Int {
+        if (dateStr.length < 10) return -1
+        return try {
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            sdf.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+            val d = sdf.parse(dateStr.take(10)) ?: return -1
+            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            cal.time = d
+            cal.get(java.util.Calendar.DAY_OF_WEEK)
+        } catch (_: Exception) { -1 }
+    }
+
     fun getAudioFingerprintsByEpisode(episodeId: String): List<AudioFingerprint> {
         val list = mutableListOf<AudioFingerprint>()
         try {

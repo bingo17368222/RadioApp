@@ -199,6 +199,20 @@ class RadioApplication : Application() {
             android.util.Log.e("RadioApplication", "v3.1.41: 过期指纹清理失败: ${e.message}")
         }
 
+        // v3.2.81-fix: 启动时清理"周末日期被构造版污染"的节目（问题2：周日节目单凭空出现
+        // 《下班路上-全城娱乐》）。每个版本只扫一次（扫全表统计标题星期分布）。
+        try {
+            val cleanupPrefs = getSharedPreferences("misdated_cleanup", MODE_PRIVATE)
+            if (cleanupPrefs.getString("done_version", "") != currentVersionName) {
+                val db2 = com.radio.app.database.RadioDatabaseHelper.getInstance(this)
+                val removed = db2.cleanupMisdatedConstructedEpisodes()
+                cleanupPrefs.edit().putString("done_version", currentVersionName).apply()
+                android.util.Log.w("RadioApplication", "v3.2.81: 启动清理周末污染构造版 $removed 条")
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("RadioApplication", "v3.2.81: 周末污染清理失败: ${e.message}")
+        }
+
         // v2.4.52: Kill :subtitle process if APK version changed.
         // The :subtitle process (SubtitleGeneratorService) survives APK updates.
         // Once .so is loaded, it can't be unloaded. We must kill the process

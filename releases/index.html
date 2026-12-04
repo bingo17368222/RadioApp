@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.80 安装</title>
+<title>RadioApp v3.2.81 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.80</div>
+  <div class="version">v3.2.81</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.80</h3>
+    <h3>更新内容 v3.2.81</h3>
     <ul>
-      <li>新增数据库导出：在设置页「更多设置」一键把播放记录、字幕、分段、指纹等数据备份为一个数据库文件（导出前自动合并 WAL，保证文件完整）</li>
-      <li>新增数据库导入：选择备份文件覆盖恢复，导入前校验文件头与本应用表结构，防止误导入其他文件；旧版本备份会自动升级表结构</li>
-      <li>导入完成后可一键重启应用，恢复结果立即生效</li>
+      <li>修复周日/周六节目单凭空出现《下班路上-全城娱乐》等工作日节目：根因是预缓存构造节目时按时段反查历史标题、不看日期，把工作日排班安到周末日期上</li>
+      <li>标题反查增加日期约束（同月同日 → 同星期几 → 放弃构造），跨天数据不再按序号取标题</li>
+      <li>启动时自动清理已被污染的周末构造版条目（存量数据一并修复）</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.80.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.81.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

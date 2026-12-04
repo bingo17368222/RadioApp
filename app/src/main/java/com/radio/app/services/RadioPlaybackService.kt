@@ -2216,15 +2216,23 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     // v3.1.212-fix: 标题匹配。先按时间槽匹配，失败后按slotIdx取对应位置标题
                     var constructedTitle = savedList.firstOrNull {
                         val parts = it.audioUrl?.substringAfterLast("/")?.substringBefore(".")?.split("_") ?: emptyList()
-                        parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot
+                        // v3.2.81-fix: 时段匹配必须同时限定"该条目属于目标日期"，
+                        // 否则跨天 savedList 会把别天同时间段节目标题安到本日期（污染根因之一）
+                        (it.broadcastAt ?: "").take(10) == targetDate &&
+                            parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot
                     }?.title
-                    if (constructedTitle.isNullOrBlank() && slotIdx < savedList.size) {
+                    if (constructedTitle.isNullOrBlank() && slotIdx < savedList.size &&
+                        savedList.all { (it.broadcastAt ?: "").take(10) == targetDate }) {
+                        // v3.2.81-fix: 序号回退仅允许 savedList 全部属于目标日期时使用。
+                        // savedList 是跨天数据时按 slotIdx 取标题会把别天节目安到本日期（污染根因之一）。
                         constructedTitle = savedList[slotIdx].title
                     }
                     // v3.1.279-fix: savedList无匹配（为空/跨天数据）时，从DB历史节目按时段反查真实标题，
                     // 避免构造版使用占位标题"节目"导致分段通知标题错误。
+                    // v3.2.81-fix: 反查必须带目标日期约束（同月同日 > 同星期几 > 放弃），
+                    // 否则周日会拿到工作日的《下班路上-全城娱乐》（只按时段匹配的污染根因）。
                     if (constructedTitle.isNullOrBlank()) {
-                        constructedTitle = queryTitleFromDbHistory(stationId, slot)
+                        constructedTitle = queryTitleFromDbHistory(stationId, slot, targetDate)
                         if (constructedTitle.isNullOrBlank()) {
                             writePreCacheLog("fetchMoreDaysForPreCache: no effective title for slot=$slot, using placeholder")
                         } else {
@@ -2381,17 +2389,51 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         return m.groupValues[1] + ":" + m.groupValues[2]
     }
 
-    /** 从DB历史节目中按时段反查有效标题（savedList无匹配时的兜底）。 */
-    private fun queryTitleFromDbHistory(stationId: String, slot: String): String? {
+    /**
+     * 从DB历史节目中按时段反查有效标题（savedList无匹配时的兜底）。
+     * v3.2.81-fix: 必须带目标日期约束，禁止跨星期类型取标题。
+     * 根因：旧实现只按时段匹配（firstOrNull），周日补拉 1700_1900 槽时命中工作日的
+     * 《下班路上-全城娱乐》并以 date=周日 落库，污染周日节目单。
+     * 匹配顺序：同月同日 > 同星期几 > 返回 null（放弃构造，宁缺毋滥）。
+     */
+    private fun queryTitleFromDbHistory(stationId: String, slot: String, targetDate: String): String? {
         try {
             val dbHistory = RadioDatabaseHelper.getInstance(this@RadioPlaybackService)
                 .getEpisodeInfosByStation(stationId, 300)
-            return dbHistory.firstOrNull { ep ->
+            val candidates = dbHistory.filter { ep ->
                 val url = ep.audioUrl ?: ""
                 val parts = url.substringAfterLast("/").substringBefore(".").split("_")
                 parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot && isEffectiveTitle(ep.title)
-            }?.title
+            }
+            if (candidates.isEmpty()) return null
+            val targetDay = targetDate.take(10)
+            val targetDow = dayOfWeekOfDate(targetDay)
+            // 1) 同月同日（往年同一天）优先
+            candidates.firstOrNull { dayOfWeekOfDate((it.broadcastAt ?: "").take(10)) > 0 &&
+                (it.broadcastAt ?: "").take(10).take(5) == targetDay.take(5) }
+                ?.let { return it.title }
+            // 2) 同星期几（周日只允许取周日历史）
+            if (targetDow > 0) {
+                candidates.firstOrNull { dayOfWeekOfDate((it.broadcastAt ?: "").take(10)) == targetDow }
+                    ?.let { return it.title }
+            }
+            // 3) 无同星期历史 → 放弃构造，防止把工作日排班标题安到周末
+            writePreCacheLog("queryTitleFromDbHistory: no same-weekday history for slot=$slot on $targetDay, skip construct")
+            return null
         } catch (_: Exception) { return null }
+    }
+
+    /** 解析 yyyy-MM-dd 得到 Calendar.DAY_OF_WEEK（时区北京时间）；解析失败返回 -1。 */
+    private fun dayOfWeekOfDate(dateStr: String): Int {
+        if (dateStr.length < 10) return -1
+        return try {
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            sdf.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+            val d = sdf.parse(dateStr.take(10)) ?: return -1
+            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            cal.time = d
+            cal.get(java.util.Calendar.DAY_OF_WEEK)
+        } catch (_: Exception) { -1 }
     }
 
     private fun isEffectiveTitle(title: String?): Boolean {
