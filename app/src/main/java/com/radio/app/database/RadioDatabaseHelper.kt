@@ -1318,33 +1318,38 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
     }
 
     /**
-     * v3.2.81-fix: 清理"周末日期被构造版污染"的节目条目（问题2存量清理）。
-     * 污染机制：预缓存构造周日/周六节目时，标题从DB历史按时段反查（旧实现不看日期），
-     * 拿到工作日排班节目（如 1700_1900《下班路上-全城娱乐》），以 date=周末 落库。
-     * 判定：构造版特征（audio_url 含 /jmd_yyyyMMdd/）+ date 为周末 +
-     *       该电台下同标题从未在任何周末出现过（纯工作日排班）→ 删除。
+     * v3.2.81-fix: 清理"日期被构造版污染"的节目条目（问题2存量清理）。
+     * v3.2.88: 统计 titleDows 时排除构造行；清理覆盖所有日期，不再只限周末。
+     * 污染机制：预缓存构造节目时标题从DB历史按时段反查（旧实现不看日期），
+     * 拿到别天/别星期排班的标题，以目标日期落库。
+     * 判定：构造行（断面 id、占位标题、或 date 与 URL 内嵌日期不一致）直接删除；
+     *       非构造行若该电台同标题的真实历史星期集合从不包含本行星期 → 删除。
      */
     fun cleanupMisdatedConstructedEpisodes(): Int {
         var deleted = 0
         try {
             val db = readableDatabase
-            // 1) 统计每个电台每个标题出现过的星期集合
+            // 1) 统计每个电台每个标题出现过的星期集合（排除构造行，避免被污染数据自证）
             val titleDows = HashMap<String, HashMap<String, MutableSet<Int>>>()
             val c1 = db.query(
-                TABLE_EPISODE_INFO, arrayOf("station_id", "title", "broadcast_at"),
+                TABLE_EPISODE_INFO, arrayOf("episode_id", "station_id", "title", "broadcast_at", "date", "audio_url"),
                 null, null, null, null, null
             )
             while (c1.moveToNext()) {
-                val st = c1.getString(0) ?: continue
-                val ti = c1.getString(1) ?: continue
-                val dow = dayOfWeekOfDate((c1.getString(2) ?: "").take(10))
+                val id = c1.getString(0)
+                val st = c1.getString(1) ?: continue
+                val ti = c1.getString(2) ?: continue
+                val date = (c1.getString(4) ?: "").ifBlank { (c1.getString(3) ?: "").take(10) }
+                val url = c1.getString(5)
+                if (isConstructedRowForCleanup(id, ti, url, date)) continue
+                val dow = dayOfWeekOfDate(date)
                 if (dow <= 0) continue
                 titleDows.getOrPut(st) { HashMap() }.getOrPut(ti) { HashSet() }.add(dow)
             }
             c1.close()
-            // 2) 找构造版 + 周末日期 + 纯工作日排班标题
+            // 2) 遍历所有 jmd 行：构造行直接删；真实标题若星期与历史不符也删（不限周末）
             val c2 = db.query(
-                TABLE_EPISODE_INFO, arrayOf("episode_id", "station_id", "title", "date"),
+                TABLE_EPISODE_INFO, arrayOf("episode_id", "station_id", "title", "date", "audio_url"),
                 "audio_url LIKE ?", arrayOf("%/jmd_%"), null, null, null
             )
             val toDelete = mutableListOf<String>()
@@ -1353,13 +1358,12 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 val st = c2.getString(1) ?: continue
                 val ti = c2.getString(2) ?: continue
                 val date = c2.getString(3) ?: continue
+                val url = c2.getString(4)
                 val dow = dayOfWeekOfDate(date)
-                if (dow != java.util.Calendar.SATURDAY && dow != java.util.Calendar.SUNDAY) continue
-                val set = titleDows[st]?.get(ti) ?: continue
-                val everWeekend = set.any {
-                    it == java.util.Calendar.SATURDAY || it == java.util.Calendar.SUNDAY
-                }
-                if (!everWeekend) toDelete.add(id)
+                val constructed = isConstructedRowForCleanup(id, ti, url, date)
+                val realDows = titleDows[st]?.get(ti)
+                val misdated = realDows != null && dow > 0 && !realDows.contains(dow)
+                if (constructed || misdated) toDelete.add(id)
             }
             c2.close()
             if (toDelete.isNotEmpty()) {
@@ -1376,6 +1380,17 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             Log.e("RadioDatabaseHelper", "cleanupMisdatedConstructedEpisodes failed: ${e.message}")
         }
         return deleted
+    }
+
+    /** v3.2.88: 构造行判定（断面 id、占位标题、或 date 与 URL 内嵌日期不一致）。 */
+    private fun isConstructedRowForCleanup(id: String?, title: String?, url: String?, date: String?): Boolean {
+        val u = url ?: return false
+        if (!u.contains("/jmd_")) return false
+        if (id?.contains("-cross") == true) return true
+        if (title.isNullOrBlank() || title == "节目" || title == "未知节目" || title.startsWith("广播节目录音")) return true
+        val m = Regex("/jmd_(\\d{8})/").find(u)?.groupValues?.getOrNull(1) ?: return false
+        val urlDate = "${m.substring(0, 4)}-${m.substring(4, 6)}-${m.substring(6, 8)}"
+        return !date.isNullOrBlank() && date.take(10) != urlDate
     }
 
     /** 解析 yyyy-MM-dd 得到 Calendar.DAY_OF_WEEK（北京时间）；失败返回 -1。 */

@@ -2512,11 +2512,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         // v3.2.81-fix: 时段匹配必须同时限定"该条目属于目标日期"，
                         // 否则跨天 savedList 会把别天同时间段节目标题安到本日期（污染根因之一）
                         (it.broadcastAt ?: "").take(10) == targetDate &&
-                            parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot
+                            parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot &&
+                            // v3.2.88: 构造行标题本身就是错的，禁止作为标题来源
+                            !isConstructedEpisodeRow(it) && isEffectiveTitle(it.title)
                     }?.title
                     if (!constructedTitle.isNullOrBlank()) titleSource = "savedList-sameDate"
                     if (constructedTitle.isNullOrBlank() && slotIdx < savedList.size &&
-                        savedList.all { (it.broadcastAt ?: "").take(10) == targetDate }) {
+                        savedList.all { (it.broadcastAt ?: "").take(10) == targetDate && !isConstructedEpisodeRow(it) } &&
+                        isEffectiveTitle(savedList[slotIdx].title)) {
                         // v3.2.81-fix: 序号回退仅允许 savedList 全部属于目标日期时使用。
                         // savedList 是跨天数据时按 slotIdx 取标题会把别天节目安到本日期（污染根因之一）。
                         constructedTitle = savedList[slotIdx].title
@@ -2702,7 +2705,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val candidates = dbHistory.filter { ep ->
                 val url = ep.audioUrl ?: ""
                 val parts = url.substringAfterLast("/").substringBefore(".").split("_")
-                parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot && isEffectiveTitle(ep.title)
+                parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot && isEffectiveTitle(ep.title) &&
+                    // v3.2.88: 候选池排除构造行，避免用被污染的标题再次污染新日期
+                    !isConstructedEpisodeRow(ep)
             }
             if (candidates.isEmpty()) {
                 writePreCacheLog("TITLE_DB targetDate=${targetDate.take(10)} dow=${dayOfWeekOfDate(targetDate.take(10))} slot=$slot candidates=0 result=giveUp(noCandidate)")
@@ -2716,8 +2721,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             writePreCacheLog("TITLE_DB targetDate=$targetDay dow=$targetDow slot=$slot candidates=${candidates.size} sample=[$sample]")
             // 1) 同月同日（往年同一天）优先
+            // v3.2.88: 旧实现比较 take(5) 等于只比较年份前缀，等于没有日期约束；
+            // 改为真正比较 MM-dd（月日相同）。
             candidates.firstOrNull { dayOfWeekOfDate((it.broadcastAt ?: "").take(10)) > 0 &&
-                (it.broadcastAt ?: "").take(10).take(5) == targetDay.take(5) }
+                (it.broadcastAt ?: "").take(10).takeLast(5) == targetDay.takeLast(5) }
                 ?.let {
                     writePreCacheLog("TITLE_DB hit=sameMonthDay srcDate=${(it.broadcastAt ?: "").take(10)} title=${it.title} targetDow=$targetDow")
                     return it.title
@@ -2748,6 +2755,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             cal.time = d
             cal.get(java.util.Calendar.DAY_OF_WEEK)
         } catch (_: Exception) { -1 }
+    }
+
+    /**
+     * v3.2.88: 判定一行是否为"构造行"（预缓存拼接出来的节目）。
+     * 仅靠 audio_url 含 /jmd_ 会误伤 API 真实节目（真实节目也用同样的 jmd 路径），
+     * 因此再叠加：断面 id、占位标题、或 date 与 URL 内嵌日期不一致。
+     */
+    private fun isConstructedEpisodeRow(ep: Episode): Boolean {
+        val url = ep.audioUrl ?: return false
+        if (!url.contains("/jmd_")) return false
+        if ((ep.id ?: "").contains("-cross")) return true
+        if (!isEffectiveTitle(ep.title)) return true
+        val m = Regex("/jmd_(\\d{8})/").find(url)?.groupValues?.getOrNull(1) ?: return false
+        val urlDate = "${m.substring(0, 4)}-${m.substring(4, 6)}-${m.substring(6, 8)}"
+        val d = (ep.broadcastAt ?: "").take(10)
+        return d.isNotBlank() && d != urlDate
     }
 
     private fun isEffectiveTitle(title: String?): Boolean {
