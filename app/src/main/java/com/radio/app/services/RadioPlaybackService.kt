@@ -15,8 +15,10 @@ import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -69,6 +71,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.Objects
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener {
@@ -229,7 +233,34 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) {}
     }
 
+    // v3.2.83: ExoPlayer 整体搬到专用 HandlerThread（Builder.setLooper）。
+    // 所有 Player 方法（seekTo/play/pause/currentPosition/duration/isPlaying/buffered/release）
+    // 必须在该线程执行，否则 ExoPlayer 抛 "Player is accessed on the wrong thread"
+    // （v3.2.82 日志实测 5 处 seek 全部 no-op）。主线程只读下面的 cached* 快照。
+    @Volatile
     private var player: ExoPlayer? = null
+    private var playerThread: HandlerThread? = null
+    private var playerHandler: Handler? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var playerInitializing = false
+    @Volatile private var cachedPosition: Long = 0L
+    @Volatile private var cachedDuration: Long = 0L
+    @Volatile private var cachedBufferedPosition: Long = 0L
+    @Volatile private var cachedBufferedPercentage: Int = 0
+    @Volatile private var cachedIsPlaying: Boolean = false
+    @Volatile private var cachedPlaybackState: Int = Player.STATE_IDLE
+    // v3.2.83: seek 代际与超时。isSeekingToPosition 必须有出口，不能永久卡住进度保存链路。
+    private var seekGeneration: Int = 0
+    private var seekTimeoutRunnable: Runnable? = null
+    private var pendingSeekSavePos: Long = -1L
+    private val PLAYER_SNAPSHOT_MS = 100L
+    private val SEEK_TIMEOUT_MS = 8000L
+    private val playerSnapshotRunnable = object : Runnable {
+        override fun run() {
+            snapshotPlayer()
+            playerHandler?.postDelayed(this, PLAYER_SNAPSHOT_MS)
+        }
+    }
     private val binder = LocalBinder()
     private var currentEpisode: Episode? = null
     // [v2.1.8] getCurrentEpisode() already exists at line ~3703
@@ -249,6 +280,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private var currentStreamUrl = ""
     // v2.4.144: Actual URI passed to ExoPlayer. May point to a local cache file even when
     // currentStreamUrl/currentPlayingUrl still hold the original network URL.
+    @Volatile
     private var currentPlaybackUri = ""
     private var progressHandler: Handler? = null
     private var progressRunnable: Runnable? = null
@@ -279,11 +311,6 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     // v2.4.182: Offload log writes to a background thread so notification/segment buttons
     // don't block the main thread with synchronous file I/O.
     private val logExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-
-    // v3.2.82-fix: 专用 seek 线程。ExoPlayer.seekTo 会等待 playback 线程的 playerLock
-    // （3 小时大文件解析 + 磁盘 IO 竞争时实测阻塞主线程 4.3 秒，叠加回调停摆 7.2 秒触发 ANR）。
-    // ExoPlayer 允许任意线程调用 seekTo，故把该调用移出主线程，UI 与消息循环不再被卡。
-    private val seekExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     // v3.2.82-fix: 最近一次 seek 时间戳，seek 后 5 秒内暂停预缓存下载（磁盘 IO 让路）。
     @Volatile
@@ -382,7 +409,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     smartResumeRunning = false
                     // [v2.3.5] Only resume if player exists; if null, let play() handle recovery
                     if (player != null) {
-                        player?.play()
+                        runOnPlayerThread { player?.play() }
                         prepared = true
                     } else {
                         writeServiceLog("audiofocus", " smartResume: player is null, calling play() for recovery")
@@ -748,7 +775,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // ExoPlayer has a race condition where isPlaying briefly returns true ~400ms-1.5s after pause(),
         // which would overwrite STATE_PAUSED with STATE_PLAYING, causing notification button to show wrong state.
         // If userPaused or pausedByAudioFocus is true, state MUST be PAUSED regardless of player.isPlaying.
-        val playerIsPlaying = player?.isPlaying == true
+        val playerIsPlaying = cachedIsPlaying
         val state = when {
             userPaused -> PlaybackStateCompat.STATE_PAUSED
             pausedByAudioFocus -> PlaybackStateCompat.STATE_PAUSED
@@ -785,7 +812,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun updateMediaSessionMetadata() {
         val episode = currentEpisode ?: return  // 直播时 currentEpisode 为 null，直接返回
         // 优先使用播放器实际时长，未准备好时回退到节目元数据时长（毫秒）
-        val dur = player?.duration ?: 0L
+        val dur = cachedDuration
         val effectiveDur = if (dur > 0) dur else (episode.duration.times(1000))
         // v2.4.102: Include date+time in title for MIUI MediaStyle notification
         val dateStr = if (notificationDate.length >= 10) notificationDate.substring(5, 10) else ""
@@ -812,70 +839,79 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun ensurePlayerInitialized() {
-        if (player != null) return
+        if (player != null || playerInitializing) return
+        playerInitializing = true
         try {
-            val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
-                .setDefaultRequestProperties(mapOf(
-                    "Referer" to "https://www.hndt.com/"
-                ))
+            // v3.2.83: 专用 HandlerThread。ExoPlayer.Builder.setLooper 决定 Player 的
+            // 应用线程：所有 Player 方法与回调都固定在该线程，主线程只读缓存快照。
+            if (playerHandler == null) {
+                val thread = HandlerThread("RadioExoPlayer", Process.THREAD_PRIORITY_AUDIO)
+                thread.start()
+                playerThread = thread
+                playerHandler = Handler(thread.looper)
+            }
+            val handler = playerHandler ?: return
+            if (player != null) return
+            val latch = CountDownLatch(1)
+            // 创建 Player + addListener 都必须在 Player 线程执行，否则 addListener 自身
+            // 也会触发 "Player is accessed on the wrong thread"。
+            handler.post {
+                try {
+                    if (player == null) {
+                        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+                            .setUserAgent("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+                            .setDefaultRequestProperties(mapOf(
+                                "Referer" to "https://www.hndt.com/"
+                            ))
 
-            // v2.4.119: Custom LoadControl for faster episode switching.
-            // Default ExoPlayer: bufferForPlaybackMs=2500, bufferForPlaybackAfterRebufferMs=5000
-            // This means 2.5-5 seconds of silence after setMediaItem before audio starts.
-            // Reduce to 1000ms/1000ms for near-instant playback start.
-            // Trade-off: may rebuffer more on slow networks, but audio starts much faster.
-            val loadControl = com.google.android.exoplayer2.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    15000,  // minBufferMs: 15s (default 50s) — enough for smooth playback
-                    30000,  // maxBufferMs: 30s (default 50s) — cap memory usage
-                    1000,   // bufferForPlaybackMs: 1s (default 2.5s) — fast start
-                    1000    // bufferForPlaybackAfterRebufferMs: 1s (default 5s) — fast resume after rebuffer
-                )
-                .build()
+                        // v2.4.119: Custom LoadControl for faster episode switching.
+                        val loadControl = com.google.android.exoplayer2.DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(
+                                15000,  // minBufferMs
+                                30000,  // maxBufferMs
+                                1000,   // bufferForPlaybackMs
+                                1000    // bufferForPlaybackAfterRebufferMs
+                            )
+                            .build()
 
-            // v2.4.145: Wrap the HTTP factory in DefaultDataSource so ExoPlayer can also read
-            // local file:// URIs when we have a cached copy. Without this, file URIs fail offline.
-            val dataSourceFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
-            player = ExoPlayer.Builder(this)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-                .setLoadControl(loadControl)
-                .build()
-                .apply {
-                    addListener(object : Player.Listener {
+                        // v2.4.145: DefaultDataSource also supports local file:// cache.
+                        val dataSourceFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
+                        val newPlayer = ExoPlayer.Builder(this)
+                            .setLooper(handler.looper)
+                            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+                            .setLoadControl(loadControl)
+                            .build()
+                        newPlayer.addListener(object : Player.Listener {
                         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                             super.onPositionDiscontinuity(oldPosition, newPosition, reason)
-                            val actualPos = player?.currentPosition ?: -1L
-                            Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: reason=$reason, actualPos=$actualPos, authPos=$authoritativePosition, isSeeking=$isSeekingToPosition, target=$seekTargetPosition")
-                            if (isSeekingToPosition) {
-                                // [v2.0.91] Only clear seeking state when position is near target.
-                                // ExoPlayer may fire discontinuity multiple times during a seek, reporting
-                                // intermediate positions (including 0). Prematurely clearing isSeekingToPosition
-                                // causes getCurrentPosition() to report the intermediate/0 position instead of
-                                // the seek target, leading to UI flicker and apparent backtracking.
-                                if (actualPos >= seekTargetPosition - 2000) {
-                                    isSeekingToPosition = false
-                                    safeUpdatePosition(actualPos)
-                                } else {
-                                    Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: still seeking, actualPos=$actualPos < target-2000=${seekTargetPosition-2000}, keeping isSeekingToPosition=true")
-                                }
-                                player?.playWhenReady = true
-                                // v3.2.82-fix: seek 回调里的通知刷新与定时器启动移出主线程。
-                                // 该回调在主线程执行，notifyNotification + startPositionSaver
-                                // 是第二次停摆（日志实测 2.9 秒）的来源，与 seekTo 等锁叠加超 ANR。
-                                seekExecutor.execute {
-                                    try {
-                                        notifyNotification()
-                                        startPositionSaver()
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "seek callback async notify failed: ${e.message}")
+                            // v3.2.83: 回调运行在 Player 线程，先取快照，再把状态更新投递回主线程。
+                            val actualPos = try { player?.currentPosition ?: -1L } catch (_: Exception) { -1L }
+                            snapshotPlayer()
+                            mainHandler.post {
+                                Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: reason=$reason, actualPos=$actualPos, authPos=$authoritativePosition, isSeeking=$isSeekingToPosition, target=$seekTargetPosition")
+                                if (isSeekingToPosition) {
+                                    // [v2.0.91] Only clear seeking state when position is near target.
+                                    if (actualPos >= seekTargetPosition - 2000) {
+                                        isSeekingToPosition = false
+                                        cancelSeekTimeout()
+                                        commitSeekPositionIfNeeded(actualPos)
+                                        safeUpdatePosition(actualPos)
+                                    } else {
+                                        Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: still seeking, actualPos=$actualPos < target-2000=${seekTargetPosition-2000}, keeping isSeekingToPosition=true")
                                     }
+                                    runOnPlayerThread { player?.playWhenReady = true }
+                                    notifyNotification()
+                                    startPositionSaver()
+                                } else {
+                                    safeUpdatePosition(actualPos)
                                 }
-                            } else {
-                                safeUpdatePosition(actualPos)
                             }
                         }
                         override fun onPlaybackStateChanged(state: Int) {
+                            // v3.2.83: 回调运行在 Player 线程；先取快照，再把状态机迁移到主线程。
+                            val curPosSnapshot = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                            snapshotPlayer()
+                            mainHandler.post {
                             when (state) {
                                 Player.STATE_READY -> {
                                     prepared = true
@@ -884,7 +920,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                     // current episode. If curPos is far from episodeStartPos/seekTarget,
                                     // this STATE_READY likely belongs to the previous media item during
                                     // rapid episode switching, so keep episodeSwitching=true.
-                                    val curPos = player?.currentPosition ?: 0L
+                                    val curPos = curPosSnapshot
                                     val expectedPos = if (seekTargetPosition > 0) seekTargetPosition else episodeStartPos
                                     val posDelta = kotlin.math.abs(curPos - expectedPos)
                                     if (episodeSwitching && expectedPos > 0 && posDelta > 120000 && stalePosRejectCount < 5) {
@@ -899,6 +935,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         if (curPos >= seekTargetPosition - 2000) {
                                             Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] STATE_READY: pos=$curPos near target=$seekTargetPosition, clearing seeking state")
                                             isSeekingToPosition = false
+                                            cancelSeekTimeout()
+                                            commitSeekPositionIfNeeded(curPos)
                                             safeUpdatePosition(curPos)
                                         } else {
                                             Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] STATE_READY: pos=$curPos NOT near target=$seekTargetPosition, keeping seeking state, authPos=$authoritativePosition")
@@ -918,10 +956,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         // v3.2.82-fix: 与手动 seek 同理，恢复位置的 seekTo 也移出主线程，
                                         // 大文件 STATE_READY 后的首次 seek 同样会等 playerLock 卡 UI。
                                         val restorePos = pendingStartPosition
-                                        seekExecutor.execute {
-                                            try { player?.seekTo(restorePos) } catch (e: Exception) {
-                                                writeServiceLog("playback", " STATE_READY: restore seek failed: ${e.message}")
-                                            }
+                                        val restoreGen = ++seekGeneration
+                                        scheduleSeekTimeout(restoreGen)
+                                        playerSeekTo(restorePos) { ok ->
+                                            if (!ok) writeServiceLog("playback", " STATE_READY: restore seek failed")
                                         }
                                         positionRestoreRequested = false
                                         // v2.4.43: CRITICAL FIX - Clear pendingStartPosition!
@@ -931,7 +969,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         writeServiceLog("playback", " STATE_READY: clearing pendingStartPosition (was $pendingStartPosition)")
                                         pendingStartPosition = -1L
                                     }
-                                    player?.playWhenReady = true
+                                    runOnPlayerThread { player?.playWhenReady = true }
                                     playbackInitializing = false
                                     isRetrying = false
                                     errorRetryCount = 0
@@ -976,8 +1014,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                 }
             }
+                            }
         }
         override fun onPlayerError(error: PlaybackException) {
+                            // v3.2.83: 回调在 Player 线程，先快照再回主线程处理重试/释放。
+                            snapshotPlayer()
+                            mainHandler.post {
                             try {
                                 val errMsg = try { error.message ?: "unknown error" } catch (_: Exception) { "unknown error" }
                                 Log.e(TAG, "ExoPlayer error: $errMsg")
@@ -1018,13 +1060,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         retryRunnable = null
                                         if (isRetrying) {
                                             try {
-                                                player?.let {
-                                                    it.stop()
-                                                    it.clearMediaItems()
-                                                    it.setMediaItem(MediaItem.fromUri(currentPlaybackUri))
-                                                    it.playWhenReady = true
-                                                    it.prepare()
-                                                    it.play()
+                                                runOnPlayerThread {
+                                                    player?.let {
+                                                        it.stop()
+                                                        it.clearMediaItems()
+                                                        it.setMediaItem(MediaItem.fromUri(currentPlaybackUri))
+                                                        it.playWhenReady = true
+                                                        it.prepare()
+                                                        it.play()
+                                                    }
                                                 }
                                                 writeServiceLog("playback", "onPlayerError: retry #${errorRetryCount} executed")
                                             } catch (e: Exception) {
@@ -1037,8 +1081,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                                 // [v2.3.3] Release broken player on retry exception too, so next playEpisode recreates it
                                                 val brokenPlayer2 = player
                                                 player = null
-                                                try { brokenPlayer2?.stop(); brokenPlayer2?.clearMediaItems() } catch (_: Exception) {}
-                                                try { brokenPlayer2?.release() } catch (_: Exception) {}
+                                                runOnPlayerThread {
+                                                    try { brokenPlayer2?.stop(); brokenPlayer2?.clearMediaItems() } catch (_: Exception) {}
+                                                    try { brokenPlayer2?.release() } catch (_: Exception) {}
+                                                }
                                                 try { callback?.onError("播放重试失败: ${e.message ?: "未知错误"}") } catch (_: Exception) {}
                                             }
                                         }
@@ -1056,13 +1102,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                     // Release player safely - post to avoid doing dangerous ops inside error callback
                                     val brokenPlayer = player
                                     player = null
-                                    try {
-                                        brokenPlayer?.stop()
-                                        brokenPlayer?.clearMediaItems()
-                                    } catch (_: Exception) {}
-                                    try {
-                                        brokenPlayer?.release()
-                                    } catch (_: Exception) {}
+                                    runOnPlayerThread {
+                                        try {
+                                            brokenPlayer?.stop()
+                                            brokenPlayer?.clearMediaItems()
+                                        } catch (_: Exception) {}
+                                        try {
+                                            brokenPlayer?.release()
+                                        } catch (_: Exception) {}
+                                    }
                                     try { callback?.onError("播放失败: $errMsg") } catch (_: Exception) {}
                                 }
                             } catch (e: Exception) {
@@ -1070,10 +1118,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                 Log.e(TAG, "onPlayerError internal error", e)
                                 try { player = null } catch (_: Exception) {}
                             }
+                            }
                         }
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            snapshotPlayer()
+                            mainHandler.post {
                             // seek 到记忆位置期间不通知 UI，避免播放/暂停循环抖动
-                            if (isSeekingToPosition) return
+                            if (isSeekingToPosition) return@post
                             // [v2.0.76] Issue 6 Fix: Ignore spurious isPlaying=true after pause intent.
                             // ExoPlayer briefly reports isPlaying=true ~400ms-1.5s after pause(), which would
                             // overwrite our authoritative PAUSED state. If userPaused or pausedByAudioFocus,
@@ -1089,10 +1140,141 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                 // v2.4.117: Don't reset lastNotificationContentHash — force flag is sufficient
                                 notifyNotification()
                             }
+                            }
                         }
-                    })
+                            })
+                        player = newPlayer
+                        snapshotPlayer()
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "ExoPlayer init failed on player thread", e)
+                } finally {
+                    latch.countDown()
                 }
+            }
+            latch.await(3, TimeUnit.SECONDS)
+            handler.removeCallbacks(playerSnapshotRunnable)
+            handler.post(playerSnapshotRunnable)
         } catch (e: Exception) { Log.e(TAG, "ExoPlayer init failed", e) }
+        finally { playerInitializing = false }
+    }
+
+    // ==================== v3.2.83: Player 线程 / 快照 / seek 收敛 ====================
+
+    /** 只能在 Player 线程调用：把 Player 的真实状态复制到 cached* 快照供主线程读取。 */
+    private fun snapshotPlayer() {
+        val p = player ?: return
+        try {
+            cachedPosition = p.currentPosition
+            cachedDuration = p.duration
+            cachedBufferedPosition = p.bufferedPosition
+            cachedBufferedPercentage = p.bufferedPercentage
+            cachedIsPlaying = p.isPlaying
+            cachedPlaybackState = p.playbackState
+        } catch (e: Exception) {
+            Log.w(TAG, "snapshotPlayer failed: ${e.message}")
+        }
+    }
+
+    /** 所有 Player 写操作统一投递到 Player 线程；已在 Player 线程则直接执行。 */
+    private fun runOnPlayerThread(block: () -> Unit) {
+        val h = playerHandler
+        if (h == null) {
+            try { block() } catch (e: Exception) { Log.w(TAG, "player op failed: ${e.message}") }
+            return
+        }
+        if (Looper.myLooper() == h.looper) {
+            try { block() } catch (e: Exception) { Log.w(TAG, "player op failed: ${e.message}") }
+        } else {
+            h.post {
+                try { block() } catch (e: Exception) { Log.w(TAG, "player op failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun cancelSeekTimeout() {
+        seekTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        seekTimeoutRunnable = null
+    }
+
+    /** v3.2.83: isSeekingToPosition 必须有超时出口，否则保存链路会被永久 BLOCKED。 */
+    private fun scheduleSeekTimeout(gen: Int) {
+        cancelSeekTimeout()
+        val r = Runnable {
+            if (gen == seekGeneration && isSeekingToPosition) {
+                writeServiceLog("playback", " seek timeout: reset isSeekingToPosition after ${SEEK_TIMEOUT_MS}ms (gen=$gen, target=$seekTargetPosition, cachedPos=$cachedPosition)")
+                isSeekingToPosition = false
+                seekTargetPosition = 0L
+                pendingSeekSavePos = -1L
+                forceNotificationUpdate = true
+                notifyNotification()
+            }
+        }
+        seekTimeoutRunnable = r
+        mainHandler.postDelayed(r, SEEK_TIMEOUT_MS)
+    }
+
+    private fun resetSeekingState(reason: String) {
+        cancelSeekTimeout()
+        if (isSeekingToPosition) {
+            writeServiceLog("playback", " seek reset: $reason (target=$seekTargetPosition, cachedPos=$cachedPosition)")
+        }
+        isSeekingToPosition = false
+        seekTargetPosition = 0L
+        pendingSeekSavePos = -1L
+    }
+
+    /**
+     * v3.2.83: 只有 Player 真实位置靠近 seek 目标（±5s）才写 SharedPreferences。
+     * 先写目标值会在 seek 实际失败/被中断时把错误进度持久化。
+     */
+    private fun commitSeekPositionIfNeeded(actualPos: Long) {
+        val target = pendingSeekSavePos
+        if (target <= 0) return
+        pendingSeekSavePos = -1L
+        if (actualPos < 0 || kotlin.math.abs(actualPos - target) > 5000) {
+            writeServiceLog("playback", " seek verify FAILED: actualPos=$actualPos target=$target, not saving")
+            return
+        }
+        val ep = currentEpisode ?: return
+        val episodeKey = ep.id ?: ""
+        if (episodeKey.isBlank() || isLive) return
+        getSharedPreferences("playback_positions", MODE_PRIVATE)
+            .edit().putLong(episodeKey, target).apply()
+        writeServiceLog("playback", " seekTo: verified actualPos=$actualPos, saved position=$target for episodeId=$episodeKey")
+    }
+
+    /**
+     * v3.2.83: 在 Player 线程执行 seekTo；失败不空吞：记录日志并回退为
+     * setMediaItem(uri, pos)+prepare。onResult 回到主线程报告是否成功。
+     */
+    private fun playerSeekTo(pos: Long, onResult: ((Boolean) -> Unit)? = null) {
+        runOnPlayerThread {
+            var ok = false
+            val p = player
+            if (p != null) {
+                try {
+                    p.seekTo(pos)
+                    ok = true
+                } catch (e: Exception) {
+                    writeServiceLog("playback", " seekTo: player.seekTo($pos) failed: ${e.message}")
+                    if (currentPlaybackUri.isNotBlank()) {
+                        try {
+                            p.setMediaItem(MediaItem.fromUri(currentPlaybackUri), pos)
+                            p.prepare()
+                            p.playWhenReady = true
+                            ok = true
+                            writeServiceLog("playback", " seekTo: fallback setMediaItem+prepare($pos) ok")
+                        } catch (e2: Exception) {
+                            writeServiceLog("playback", " seekTo: fallback failed: ${e2.message}")
+                        }
+                    }
+                }
+                snapshotPlayer()
+            }
+            val result = ok
+            mainHandler.post { onResult?.invoke(result) }
+        }
     }
 
     private fun startBackgroundDownload() {
@@ -4679,17 +4861,20 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (savedPos > 0 && !isLive) {
             isSeekingToPosition = true
             lastPositionRestoreTime = System.currentTimeMillis()
-            player?.playWhenReady = false  // Keep paused until seek completes
-            // v3.2.82-fix: 恢复位置的 seek 移出主线程（大文件 prepare 后首次 seek 会等 playerLock）
-            val restorePlayer = player
-            seekExecutor.execute { try { restorePlayer?.seekTo(savedPos) } catch (_: Exception) {} }
-            lastSeekAtMs = System.currentTimeMillis()
+            runOnPlayerThread { player?.playWhenReady = false }  // Keep paused until seek completes
+            // v3.2.83: 恢复位置的 seek 同样在 Player 线程执行，并带代际超时保护。
+            val restoreGen = ++seekGeneration
+            scheduleSeekTimeout(restoreGen)
+            playerSeekTo(savedPos) { ok ->
+                if (ok) lastSeekAtMs = System.currentTimeMillis()
+            }
             Log.d(TAG, "Restored position: ${savedPos}ms, waiting for seek completion before play, will not save position for 5s")
-            // v2.4.37: Reduced from 30s to 5s - 30s was blocking ALL position saves for
-            // 30 seconds after starting playback, even for the 5-second auto-save.
-            // The seek should complete within 2-3 seconds; 5s is enough safety margin.
+            // v2.4.37: 5 秒宽限期，避免恢复位置期间被周期保存覆盖。
             positionSaveHandler?.postDelayed({
-                isSeekingToPosition = false
+                if (restoreGen == seekGeneration) {
+                    isSeekingToPosition = false
+                    cancelSeekTimeout()
+                }
                 Log.d(TAG, "Position restore grace period ended, position saving enabled")
             }, 5000)
         }
@@ -4909,9 +5094,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
     private fun startProgressPolling() {
         progressRunnable = Runnable {
-            player?.let { p ->
+            run {
                 // v3.1.146-fix: 未播放时跳过轮询，减少CPU占用
-                if (!p.isPlaying) {
+                if (!cachedIsPlaying) {
                     progressHandler?.postDelayed(progressRunnable!!, 1000)
                     return@Runnable
                 }
@@ -5046,7 +5231,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun updateNotification(): Notification {
-        writeServiceLog("notification", "updateNotification: title=$notificationTitle, subText=$notificationSubText, date=$notificationDate, timeRange=$notificationTimeRange, playing=${player?.isPlaying}, userPaused=$userPaused, prepared=$prepared, contentHash=$lastNotificationContentHash")
+        writeServiceLog("notification", "updateNotification: title=$notificationTitle, subText=$notificationSubText, date=$notificationDate, timeRange=$notificationTimeRange, playing=${cachedIsPlaying}, userPaused=$userPaused, prepared=$prepared, contentHash=$lastNotificationContentHash")
         // [Issue 5 Fix] 构建通知栏前先刷新 MediaSession 元数据，避免显示上一集陈旧信息
         updateMediaSessionMetadata()
         // 每次更新时重新加载通知栏样式，确保设置更改即时生效
@@ -5103,11 +5288,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (!isLive) {
             remoteViews.setViewVisibility(R.id.notification_progress_area, android.view.View.VISIBLE)
             val pos = getCurrentPosition()
-            val rawPlayerDur = player?.duration ?: 0L
+            val rawPlayerDur = cachedDuration
             val dur = getSafeDuration()
             val epId = currentEpisode?.id ?: "null"
             val epTitle = currentEpisode?.title ?: "null"
-            val isPlaying = player?.isPlaying ?: false
+            val isPlaying = cachedIsPlaying
             writeServiceLog("notification", "[v2.0.77-PROGRESS] progress_area=VISIBLE, pos=$pos, rawPlayerDur=$rawPlayerDur, safeDur=$dur, prepared=$prepared, isPlaying=$isPlaying, playbackStarted=$playbackStarted, userPaused=$userPaused, pausedByAF=$pausedByAudioFocus, epId=$epId, epTitle=$epTitle, progressBar will show=${dur > 0}")
             if (dur > 0) {
                 // [v2.0.77] Issue 6 Fix: Cap pos to dur to prevent overflow/full-progress bug.
@@ -5308,13 +5493,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun updateNotificationProgressOnly() {
         val pos = getCurrentPosition()
         val dur = if (!isLive) getSafeDuration() else 0L
-        val rawPlayerDur = player?.duration ?: 0L
+        val rawPlayerDur = cachedDuration
         // [v2.0.78] Include pauseConfirmedUntil to prevent flicker
         val inPauseConfirmWindow = System.currentTimeMillis() < pauseConfirmedUntil
         var playing = playbackStarted && !userPaused && !pausedByAudioFocus && !inPauseConfirmWindow
         // v3.1.2: 通知栏状态与实际播放不同步修复。
         // 当 ExoPlayer 实际在播放但标志位显示暂停时，自动修正标志位并强制刷新通知。
-        val actualPlaying = prepared && player?.isPlaying == true
+        val actualPlaying = prepared && cachedIsPlaying
         if (actualPlaying && !playing && !episodeSwitching) {
             writeServiceLog("notification", "[v3.1.2-PROGRESS-POLL] STATE MISMATCH: player.isPlaying=true but computed playing=false (userPaused=$userPaused, pausedByAudioFocus=$pausedByAudioFocus, inPauseConfirmWindow=$inPauseConfirmWindow). Resetting flags.")
             userPaused = false
@@ -5641,11 +5826,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val pos = getCurrentPosition()
             // [v2.0.73] Issue 5 Fix: Use getSafeDuration() which filters out Long.MIN_VALUE
             // (C.TIME_UNSET from ExoPlayer during reset) and falls back to cached/episode/default duration
-            val rawPlayerDur = player?.duration ?: 0L
+            val rawPlayerDur = cachedDuration
             val dur = getSafeDuration()
             val epId = currentEpisode?.id ?: "null"
             val epTitle = currentEpisode?.title ?: "null"
-            val isPlaying = player?.isPlaying ?: false
+            val isPlaying = cachedIsPlaying
             writeServiceLog("notification", "[v2.0.77-PROGRESS-MEDIA] progress_area=VISIBLE, pos=$pos, rawPlayerDur=$rawPlayerDur, safeDur=$dur, prepared=$prepared, isPlaying=$isPlaying, playbackStarted=$playbackStarted, userPaused=$userPaused, pausedByAF=$pausedByAudioFocus, epId=$epId, epTitle=$epTitle, progressBar will show=${dur > 0}")
             if (dur > 0) {
                 // [v2.0.77] Issue 6 Fix: Cap pos to dur
@@ -5913,7 +6098,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         saveCurrentPosition()
         // 用户从最近任务划掉应用时，确保服务不被杀死
         // 如果正在播放，重新启动前台通知
-        if (playbackStarted || player?.isPlaying == true) {
+        if (playbackStarted || cachedIsPlaying) {
             Log.d(TAG, "onTaskRemoved: playback is active, keeping service alive")
             val notification = buildNotification()
             isForegroundService = true  // [v2.0.77] mark as foreground
@@ -5927,14 +6112,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
     private fun seekToPercent(pct: Float) {
         if (isLive || !prepared) return
-        val dur = player?.duration ?: 0L
+        val dur = cachedDuration
         if (dur <= 0) return
         // v2.4.179: Manual seek breaks the segment-button chain.
         lastSegmentNavTarget = -1L
         // v3.2.82-fix: 进度条 seek 同样移出主线程（拖动进度条是"跳转进度卡顿"的主要入口）
         val pctTarget = (dur * pct).toLong()
-        val pctPlayer = player
-        seekExecutor.execute { try { pctPlayer?.seekTo(pctTarget) } catch (_: Exception) {} }
+        playerSeekTo(pctTarget)
         notifyNotification()
     }
 
@@ -5944,8 +6128,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         lastSegmentNavTarget = -1L
         // v3.2.82-fix: 秒级跳转同样移出主线程
         val secTarget = (sec * 1000L).coerceAtLeast(0)
-        val secPlayer = player
-        seekExecutor.execute { try { secPlayer?.seekTo(secTarget) } catch (_: Exception) {} }
+        playerSeekTo(secTarget)
         notifyNotification()
     }
 
@@ -5991,14 +6174,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             pendingAudioFocusResume = false
             pausedByAudioFocus = false
             audioFocusLossType = FOCUS_LOSS_NONE
-            player?.volume = 1.0f
+            runOnPlayerThread { player?.volume = 1.0f }
             play()
         } else {
             writeServiceLog("audiofocus", " debounce: NOT resuming (pending=$pendingAudioFocusResume, pausedByAF=$pausedByAudioFocus, userPaused=$userPaused, lossType=$audioFocusLossType)")
             pendingAudioFocusResume = false
             // If ducked, restore volume
             if (audioFocusLossType == FOCUS_LOSS_DUCK) {
-                player?.volume = 1.0f
+                runOnPlayerThread { player?.volume = 1.0f }
                 audioFocusLossType = FOCUS_LOSS_NONE
                 pausedByAudioFocus = false
             }
@@ -6009,7 +6192,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val now = System.currentTimeMillis()
         val timeSinceLastChange = now - lastAudioFocusChangeTime
         lastAudioFocusChangeTime = now
-        writeServiceLog("audiofocus", " onAudioFocusChange: $focusChange (${focusChangeToString(focusChange)}), timeSinceLast=${timeSinceLastChange}ms, userPaused=$userPaused, pausedByAudioFocus=$pausedByAudioFocus, lossType=$audioFocusLossType, isPlaying=${player?.isPlaying}, playbackStarted=$playbackStarted")
+        writeServiceLog("audiofocus", " onAudioFocusChange: $focusChange (${focusChangeToString(focusChange)}), timeSinceLast=${timeSinceLastChange}ms, userPaused=$userPaused, pausedByAudioFocus=$pausedByAudioFocus, lossType=$audioFocusLossType, isPlaying=${cachedIsPlaying}, playbackStarted=$playbackStarted")
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 // Cancel any pending debounced resume and probing
@@ -6023,7 +6206,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 when (audioFocusLossType) {
                     FOCUS_LOSS_DUCK -> {
                         // Ducking: just restore volume, no resume needed (we never paused)
-                        player?.volume = 1.0f
+                        runOnPlayerThread { player?.volume = 1.0f }
                         writeServiceLog("audiofocus", " AUDIOFOCUS_GAIN: restoring volume from duck, NOT resuming (was just ducked)")
                         pausedByAudioFocus = false
                         audioFocusLossType = FOCUS_LOSS_NONE
@@ -6034,7 +6217,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         // Permanent loss (Pinduoduo/Douyin video): try auto-resume on GAIN for 60s.
                         // Many Chinese apps incorrectly use AUDIOFOCUS_GAIN instead of GAIN_TRANSIENT.
                         // If GAIN arrives within 60s, resume. After 60s, give up and require manual play.
-                        player?.volume = 1.0f
+                        runOnPlayerThread { player?.volume = 1.0f }
                         if (pausedByAudioFocus && !userPaused) {
                             writeServiceLog("audiofocus", " AUDIOFOCUS_GAIN: PERMANENT loss ended within 60s, auto-resuming (app like Pinduoduo used permanent focus incorrectly)")
                             pausedByAudioFocus = false
@@ -6063,8 +6246,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                     else -> {
                         // No recorded loss: check if we're playing and restore volume
-                        player?.volume = 1.0f
-                        if (player?.isPlaying == true && !userPaused) {
+                        runOnPlayerThread { player?.volume = 1.0f }
+                        if (cachedIsPlaying && !userPaused) {
                             writeServiceLog("audiofocus", " AUDIOFOCUS_GAIN: already playing, restoring volume")
                         } else if (!userPaused && !playbackInitializing && playbackStarted) {
                             writeServiceLog("audiofocus", " AUDIOFOCUS_GAIN: no loss recorded but not playing, attempting resume")
@@ -6109,7 +6292,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 focusRecoveryAttempts = 0
                 pendingAudioFocusResume = false
                 audioFocusLossType = FOCUS_LOSS_TRANSIENT
-                if (!userPaused && playbackStarted && player?.isPlaying == true) {
+                if (!userPaused && playbackStarted && cachedIsPlaying) {
                     pausedByAudioFocus = true
                     writeServiceLog("audiofocus", " AUDIOFOCUS_LOSS_TRANSIENT: pausing for transient interruption (navigation/call), will auto-resume")
                     pause(userInitiated = false)
@@ -6129,7 +6312,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 audioFocusHandler.removeCallbacks(audioFocusResumeRunnable)
                 pendingAudioFocusResume = false
                 audioFocusLossType = FOCUS_LOSS_DUCK
-                player?.volume = 0.2f
+                runOnPlayerThread { player?.volume = 0.2f }
                 writeServiceLog("audiofocus", " AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK: ducking volume to 20% (no pause, will restore on GAIN)")
             }
         }
@@ -6161,13 +6344,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         downloadProgressPct = 0; downloadDoneBytes = 0; downloadTotalBytes = 0
         ensurePlayerInitialized()
         try {
-            player?.let {
-                // v3.1.119: 移除 stop() + clearMediaItems()，与 playEpisode 的 v2.4.108 修复保持一致。
-                // stop() 将播放器置入 STATE_IDLE，后续 prepare() 可能失效导致直播卡死。
-                // setMediaItem() 会自动替换之前的媒体项，无需先 clearMediaItems()。
-                it.playWhenReady = true
-                it.setMediaItem(MediaItem.fromUri(currentPlaybackUri))
-                it.prepare()
+            runOnPlayerThread {
+                player?.let {
+                    // v3.1.119: 移除 stop() + clearMediaItems()，与 playEpisode 的 v2.4.108 修复保持一致。
+                    // stop() 将播放器置入 STATE_IDLE，后续 prepare() 可能失效导致直播卡死。
+                    // setMediaItem() 会自动替换之前的媒体项，无需先 clearMediaItems()。
+                    it.playWhenReady = true
+                    it.setMediaItem(MediaItem.fromUri(currentPlaybackUri))
+                    it.prepare()
+                }
             }
             notificationTitle = station.name; notificationSubText = "[直播]"
             notificationDate = ""; notificationTimeRange = ""; notificationPlaying = true
@@ -6566,6 +6751,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         saveLastEpisode(episode)
         ensurePlayerInitialized()
         try {
+            // v3.2.83: 主线程只更新恢复标志，Player 写操作全部投递到 Player 线程。
+            if (startPositionMs >= 0) {
+                positionRestoreRequested = false
+                pendingStartPosition = -1L
+                lastPositionRestoreTime = System.currentTimeMillis()
+                writeServiceLog("playback", " playEpisode: setMediaItem+startPos($startPositionMs), prepared")
+            }
+            val uriToPlay = currentPlaybackUri
+            val startPosToApply = startPositionMs
+            runOnPlayerThread {
             player?.let {
                 // v2.4.108: Remove stop() + clearMediaItems() which caused player stall.
                 // stop() puts player in STATE_IDLE, and subsequent seekTo() doesn't
@@ -6573,31 +6768,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 // the start position BEFORE loading, so ExoPlayer seeks during
                 // initial buffering rather than after.
                 // setMediaItem() already replaces all previous items (no need for clearMediaItems).
-                if (startPositionMs >= 0) {
-                    // [v2.2.2] Set playWhenReady=true so playback starts after seek
+                if (startPosToApply >= 0) {
                     it.playWhenReady = true
-                    // v2.4.108: Use setMediaItem(item, startPos) instead of setMediaItem(item) + seekTo()
-                    // This sets the start position before the media is loaded, which is more reliable.
-                    it.setMediaItem(MediaItem.fromUri(currentPlaybackUri), startPositionMs)
+                    // v2.4.108: setMediaItem(item, startPos) 在加载前设置起始位置，比加载后再 seek 可靠。
+                    it.setMediaItem(MediaItem.fromUri(uriToPlay), startPosToApply)
                     it.prepare()
-                    // [v2.0.54] Clear positionRestoreRequested so STATE_READY doesn't seek again
-                    positionRestoreRequested = false
-                    // v2.4.46: CRITICAL FIX - Also clear pendingStartPosition!
-                    pendingStartPosition = -1L
-                    // v2.4.113: Set lastPositionRestoreTime to block saveCurrentPosition for 5 seconds
-                    // after episode switch. Root cause of progress interference: episodeSwitching
-                    // is cleared on STATE_READY, but getCurrentPosition() still returns old episode's
-                    // position for a brief window. Periodic saveCurrentPosition fires during this
-                    // window, saving old episode's position to new episode's SharedPreferences.
-                    // Additionally, isPastEnd check fires (old pos > new dur) → clearSavedPosition
-                    // → autoPlayNextEpisode with wrong startPos. The 5-second block prevents both.
-                    lastPositionRestoreTime = System.currentTimeMillis()
-                    writeServiceLog("playback", " playEpisode: setMediaItem+startPos($startPositionMs), prepared")
                 } else {
                     it.playWhenReady = true
-                    it.setMediaItem(MediaItem.fromUri(currentPlaybackUri))
+                    it.setMediaItem(MediaItem.fromUri(uriToPlay))
                     it.prepare()
                 }
+            }
             }
             requestAudioFocus()
             updateMediaSessionState()
@@ -6667,18 +6848,19 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // [v2.0.87] Fix: If player has ended (STATE_ENDED), seek to 0 before playing.
         // ExoPlayer does NOT restart from beginning when play() is called in STATE_ENDED.
         // This was the root cause of "notification stuck at 100% progress, pause/play doesn't fix it".
-        val playerState = player?.playbackState ?: Player.STATE_IDLE
+        val playerState = cachedPlaybackState
         if (playerState == Player.STATE_ENDED) {
             writeServiceLog("playback", " play(): player in STATE_ENDED, seeking to 0 before play")
-            player?.seekTo(0)
+            playerSeekTo(0)
             authoritativePosition = 0L
             maxKnownPosition = 0L
             lastNotifiedPosition = -1L
             isSeekingToPosition = false
+            cancelSeekTimeout()
         }
 
         requestAudioFocus()
-        player?.play()
+        runOnPlayerThread { player?.play() }
         // [v2.3.5] Only set prepared=true if player actually exists
         if (player != null) {
             prepared = true
@@ -6758,7 +6940,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         smartResumeRunning = false; audioFocusHandler.removeCallbacks(smartResumeRunnable)
         audioFocusHandler.removeCallbacks(focusProbeRunnable)  // [v2.0.77] cancel probe
         focusRecoveryAttempts = 0
-        player?.pause()
+        runOnPlayerThread { player?.pause() }
         // [v2.0.78] Issue 5/6 Fix: Immediately update MediaSession PlaybackState to STATE_PAUSED
         writeServiceLog("notification", " pause(userInitiated=$userInitiated) called, userPaused=$userPaused, pausedByAF=$pausedByAudioFocus, updating MediaSession to STATE_PAUSED")
         forceNotificationUpdate = true
@@ -6818,7 +7000,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         stopAutoSkipCheck(); saveCurrentPosition()
         downloadingJob?.cancel()
         downloadActive.set(false)
-        player?.let { it.stop(); abandonAudioFocus() }
+        runOnPlayerThread { player?.stop() }
+        abandonAudioFocus()
         isForegroundService = false  // [v2.0.77] reset foreground flag
         stopForeground(STOP_FOREGROUND_REMOVE)  // [v2.0.77] properly exit foreground before cancel
         (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
@@ -6888,28 +7071,34 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             maxKnownPosition = pos
         }
         if (prepared && player != null) {
-            // v3.2.82-fix: player.seekTo 移到后台线程执行。
-            // 根因：seekTo 内部等待 playback 线程的 playerLock，大文件解析+磁盘IO竞争时
-            // 实测阻塞主线程 4.3 秒（playback.log），主线程每秒定时器全部停摆、合计 7.2 秒 → ANR。
-            val seekPlayer = player
-            seekExecutor.execute {
-                try { seekPlayer?.seekTo(pos) } catch (e: Exception) {
-                    writeServiceLog("playback", " seekTo: async seek failed: ${e.message}")
-                }
-            }
+            // v3.2.83: seek 投递到 ExoPlayer 专用线程执行；主线程不再直接触碰 Player。
+            // 成功前不写 SharedPreferences：只有位置校验通过才落盘，避免把失败的目标值持久化。
+            val gen = ++seekGeneration
+            scheduleSeekTimeout(gen)
+            pendingSeekSavePos = pos
             writeServiceLog("playback", " seekTo: immediate seek to $pos (prepared=true)")
-            lastSeekAtMs = System.currentTimeMillis()
-            // [v2.4.6] Save position immediately after seek to prevent loss on crash.
-            // Previously position was only saved periodically while playing.
-            // If the app crashes (e.g., Whisper OOM), the last seek position would be lost.
-            // v2.4.63: Use episode ID as key (unique per episode, not shared across dates)
-            val ep = currentEpisode
-            if (ep != null && pos > 0 && !isLive) {
-                val episodeKey = ep.id ?: ""
-                if (episodeKey.isNotBlank()) {
-                    getSharedPreferences("playback_positions", MODE_PRIVATE)
-                        .edit().putLong(episodeKey, pos).apply()  // apply() = asynchronous write
-                    writeServiceLog("playback", " seekTo: saved position=$pos for episodeId=$episodeKey")
+            playerSeekTo(pos) { ok ->
+                if (gen != seekGeneration) return@playerSeekTo
+                if (ok) {
+                    // 真正 seek 成功后才为预缓存让路（5 秒内暂停下载，减少磁盘竞争）。
+                    lastSeekAtMs = System.currentTimeMillis()
+                    writeServiceLog("playback", " seekTo: player accepted seek to $pos, awaiting position verification")
+                    // 兜底校验：若不再回调 discontinuity，600ms 后按快照位置确认一次。
+                    mainHandler.postDelayed({
+                        if (gen == seekGeneration && isSeekingToPosition) {
+                            val actual = cachedPosition
+                            if (kotlin.math.abs(actual - pos) <= 5000) {
+                                isSeekingToPosition = false
+                                cancelSeekTimeout()
+                                commitSeekPositionIfNeeded(actual)
+                                safeUpdatePosition(actual)
+                                forceNotificationUpdate = true
+                                notifyNotification()
+                            }
+                        }
+                    }, 600L)
+                } else {
+                    resetSeekingState("player.seekTo failed")
                 }
             }
         } else {
@@ -6953,7 +7142,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
         val curPos = getCurrentPosition()
         val pPos = curPos + skipSeconds * 1000
-        val dur = if (prepared) player?.duration ?: 0 else currentEpisode?.let {
+        val dur = if (prepared) cachedDuration else currentEpisode?.let {
             val d = it.duration; if (d < 100000) d * 1000 else d
         } ?: 0
         val targetPos = if (dur > 0 && pPos > dur) dur else pPos
@@ -7024,7 +7213,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         lastSegmentNavTarget = -1L
         seekTo(targetPos)
     }
-    fun isPlaying(): Boolean = player?.isPlaying ?: false
+    fun isPlaying(): Boolean = cachedIsPlaying
     fun isLive(): Boolean = isLive
     fun isPrepared(): Boolean = prepared
     fun getCurrentStreamUrl(): String = currentStreamUrl
@@ -7035,7 +7224,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         return playbackStarted && currentPlayingUrl.isNotBlank() && currentPlayingUrl == url
     }
     fun getCurrentPosition(): Long {
-        val rawPos = player?.currentPosition ?: 0L
+        val rawPos = cachedPosition
         // [v2.0.62] Issue 1 Fix (PowerAmp approach): Authoritative position
         // The service NEVER reports 0 when there's a known target position.
         // During preparation/seeking/buffering, ExoPlayer reports 0 or intermediate positions.
@@ -7054,6 +7243,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 // seeking state when rawPos is actually close to the target we asked for.
                 if (kotlin.math.abs(rawPos - seekTargetPosition) <= 3000) {
                     isSeekingToPosition = false
+                    cancelSeekTimeout()
+                    commitSeekPositionIfNeeded(rawPos)
                     if (rawPos > authoritativePosition) {
                         authoritativePosition = rawPos
                     }
@@ -7177,7 +7368,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun getSafeDuration(): Long {
         // [v2.0.94] During episode switch, player.duration may return the OLD episode's duration.
         // Ignore player.duration until STATE_READY clears episodeSwitching flag.
-        val rawDur = if (episodeSwitching) 0L else (player?.duration ?: 0L)
+        val rawDur = if (episodeSwitching) 0L else cachedDuration
         // [v2.0.77] Valid: positive, >=60s, <24h. Reject tiny durations (player reset artifacts).
         if (rawDur >= 60_000L && rawDur < 24L * 60 * 60 * 1000) {
             lastValidDurationMs = rawDur
@@ -7195,8 +7386,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     fun getDuration(): Long { return getSafeDuration() }
-    fun getBufferedPercentage(): Int = player?.bufferedPercentage ?: 0
-    fun getBufferedPosition(): Long = player?.bufferedPosition ?: 0L
+    fun getBufferedPercentage(): Int = cachedBufferedPercentage
+    fun getBufferedPosition(): Long = cachedBufferedPosition
     fun getCurrentEpisode(): Episode? = currentEpisode
     fun getCurrentStation(): RadioStation? = currentStation
 
@@ -8133,7 +8324,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // 根因：15分钟固定分段对长节目（如2小时）产生8个分段还算合理，但对短节目（如30分钟）
         // 只有2个分段，导航跳转幅度过大。8等分在任何时长下都提供均匀的分段粒度。
         // 同时保存到内存，避免后续调用再次进入第4步。
-        val dur = player?.duration ?: 0L
+        val dur = cachedDuration
         if (dur <= 0) return emptyList()
         val simSegCount = 8
         val segDuration = (dur / simSegCount).coerceAtLeast(1L)
@@ -8176,7 +8367,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             lastSegmentNavTarget = -1L
             // Fallback: skip forward 30 seconds
             val pos = referencePos + 30000
-            val dur = player?.duration ?: 0L
+            val dur = cachedDuration
             if (dur > 0 && pos < dur) seekTo(pos)
             return
         }
@@ -9176,8 +9367,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun startAutoSkipCheck() {
         stopAutoSkipCheck()
         autoSkipRunnable = Runnable {
-            player?.let { p ->
-                if (p.isPlaying && !isLive) {
+            run {
+                // v3.2.83: 主线程只读缓存快照，不再每秒直接读 Player（原先会卡 playerLock）。
+                if (cachedIsPlaying && !isLive) {
                     // v2.4.181: Only auto-skip water segments when the user has enabled the setting.
                     // Without this check the switch was effectively ignored.
                     if (!AppSettings.getInstance(this@RadioPlaybackService).autoSkipWater) {
@@ -9185,7 +9377,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     } else {
                         val segments = currentEpisode?.voiceSegments
                         if (segments != null) {
-                            val currentPos = p.currentPosition
+                            val currentPos = cachedPosition
                             // v3.1.146-fix: 二分查找代替线性遍历，segments按start排序
                             var lo = 0
                             var hi = segments.size - 1
@@ -9378,8 +9570,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         mediaSession?.release()
         mediaSession = null
         serviceScope.cancel()
-        player?.release()
+        // v3.2.83: release 必须在 Player 线程执行；随后 quitSafely 会先跑完已排队的 release。
+        cancelSeekTimeout()
+        val playerToRelease = player
         player = null
+        playerHandler?.removeCallbacks(playerSnapshotRunnable)
+        runOnPlayerThread {
+            try { playerToRelease?.release() } catch (e: Exception) { Log.w(TAG, "player release failed: ${e.message}") }
+        }
+        playerThread?.quitSafely()
+        playerThread = null
+        playerHandler = null
         playbackStarted = false
         (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
             .cancel(NOTIFICATION_ID)

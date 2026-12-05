@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.82 安装</title>
+<title>RadioApp v3.2.83 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,17 +95,18 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.82</div>
+  <div class="version">v3.2.83</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.82</h3>
+    <h3>更新内容 v3.2.83</h3>
     <ul>
-      <li>修复长节目播放卡顿与"无响应"：根因是跳转进度时主线程等待播放器内部锁（实测停摆 7.2 秒，超出系统 5 秒无响应阈值）</li>
-      <li>所有跳转进度操作（快进快退、拖动进度条、跳转片段、恢复播放位置）改为后台执行，界面与消息循环不再被卡住</li>
-      <li>跳转后的通知刷新同步移出主线程</li>
-      <li>跳转后 5 秒内暂停预缓存下载，让路磁盘读取，缩短播放器占用时间</li>
+      <li>修复进度跳转固定卡约 4.3 秒：v3.2.82 把 seek 放到普通后台线程，ExoPlayer 判定线程错误，seek 全部变成无效操作</li>
+      <li>播放器整体迁移到专用线程，所有播放、暂停、跳转、进度读取都在该线程执行，主线程不再等待播放器内部锁</li>
+      <li>跳转失败不再静默：记录原因并自动回退重新装载音频</li>
+      <li>跳转状态超时自动复位，不再永久阻塞进度保存</li>
+      <li>跳转成功并校验位置后才写入播放进度</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.82.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.83.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
