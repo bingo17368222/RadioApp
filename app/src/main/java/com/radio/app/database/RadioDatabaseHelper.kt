@@ -1330,7 +1330,12 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         try {
             val db = readableDatabase
             // 1) 统计每个电台每个标题出现过的星期集合（排除构造行，避免被污染数据自证）
+            // v3.2.89: 同时建立"工作日(周一至周五) 电台|时段|标题"基线。
+            // 根因：周末日期下的污染行 URL 内嵌日期与 date 一致、标题也是真实标题，
+            // 旧判定认不出它是构造行，于是它把自己星期计入 titleDows，形成自证，永远删不掉。
+            // 工作日节目单是可靠基线：周末某行的时段+标题若与工作日完全一致，即为工作日排班搬到周末。
             val titleDows = HashMap<String, HashMap<String, MutableSet<Int>>>()
+            val workdaySlotTitles = HashSet<String>()
             val c1 = db.query(
                 TABLE_EPISODE_INFO, arrayOf("episode_id", "station_id", "title", "broadcast_at", "date", "audio_url"),
                 null, null, null, null, null
@@ -1341,9 +1346,15 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 val ti = c1.getString(2) ?: continue
                 val date = (c1.getString(4) ?: "").ifBlank { (c1.getString(3) ?: "").take(10) }
                 val url = c1.getString(5)
-                if (isConstructedRowForCleanup(id, ti, url, date)) continue
                 val dow = dayOfWeekOfDate(date)
                 if (dow <= 0) continue
+                if (dow in 2..6) {
+                    val slot = extractSlotFromUrlForCleanup(url)
+                    if (slot != null) workdaySlotTitles.add("$st|$slot|$ti")
+                }
+                // 统计真实星期集合时排除所有 jmd 下载/构造行，避免污染数据自证
+                if (isConstructedRowForCleanup(id, ti, url, date)) continue
+                if (url?.contains("/jmd_") == true) continue
                 titleDows.getOrPut(st) { HashMap() }.getOrPut(ti) { HashSet() }.add(dow)
             }
             c1.close()
@@ -1363,7 +1374,11 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 val constructed = isConstructedRowForCleanup(id, ti, url, date)
                 val realDows = titleDows[st]?.get(ti)
                 val misdated = realDows != null && dow > 0 && !realDows.contains(dow)
-                if (constructed || misdated) toDelete.add(id)
+                // v3.2.89: 周末行若与工作日排班的(时段,标题)完全一致，判为工作日节目单搬到周末。
+                val slot = extractSlotFromUrlForCleanup(url)
+                val weekdayMisfit = dow in 1..7 && (dow == 1 || dow == 7) && slot != null &&
+                    workdaySlotTitles.contains("$st|$slot|$ti")
+                if (constructed || misdated || weekdayMisfit) toDelete.add(id)
             }
             c2.close()
             if (toDelete.isNotEmpty()) {
@@ -1380,6 +1395,15 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             Log.e("RadioDatabaseHelper", "cleanupMisdatedConstructedEpisodes failed: ${e.message}")
         }
         return deleted
+    }
+
+    /** v3.2.89: 从 sijiache_YYYYMMDD_HHMM_HHMM.mp4 提取时段键 HHMM_HHMM。 */
+    private fun extractSlotFromUrlForCleanup(url: String?): String? {
+        val u = url ?: return null
+        val name = u.substringAfterLast('/').substringBefore('?').substringBefore('.')
+        val parts = name.split('_')
+        if (parts.size < 4) return null
+        return "${parts[parts.size - 2]}_${parts[parts.size - 1]}"
     }
 
     /** v3.2.88: 构造行判定（断面 id、占位标题、或 date 与 URL 内嵌日期不一致）。 */

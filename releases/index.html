@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.88 安装</title>
+<title>RadioApp v3.2.89 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,17 +95,17 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.88</div>
+  <div class="version">v3.2.89</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.88</h3>
+    <h3>更新内容 v3.2.89</h3>
     <ul>
-      <li>修复晚间节目标题错配：日期规则由只比较年份改为真正比较月日</li>
-      <li>标题候选池排除构造行，避免被污染的标题再次污染新日期</li>
-      <li>预缓存已有节目标题来源同样排除构造行，取不到可靠标题时回溯真实历史星期</li>
-      <li>存量清理统计排除构造行，并覆盖所有日期，不再只清理周末</li>
+      <li>修复周末节目单仍出现晚间标题：旧清理逻辑把污染行自身当作真实排班证据，导致这些行无法被识别和删除</li>
+      <li>新增工作日排班基线：周末某行的时段与标题若与工作日完全一致，判定为工作日节目单被搬到周末并清理</li>
+      <li>统计真实星期分布时排除所有下载构造行，避免污染数据自证</li>
+      <li>升级后首次启动自动执行一次清理，覆盖所有历史日期</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.88.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.89.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
