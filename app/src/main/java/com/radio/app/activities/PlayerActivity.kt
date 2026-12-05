@@ -5461,6 +5461,8 @@ class PlayerActivity : AppCompatActivity() {
         // 3-second post-resume blackout never triggered. Skip storms started 159ms after onResume.
         // Now we update the timestamp on every onResume so the 3s blackout catches queued events.
         try { playbackService?.notifyActivityResumed() } catch (_: Exception) {}
+        // v3.2.86: 开启主线程帧监控（仅界面可见时记录，避免后台误报）
+        try { playbackService?.setUiVisible(true) } catch (_: Exception) {}
         // [跨进程] 注册字幕广播接收器（服务运行在 ":subtitle" 进程，结果通过广播回传）
         if (!subtitleReceiverRegistered) {
             val filter = IntentFilter().apply {
@@ -5913,6 +5915,8 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         writeJitterLog("onPause")
+        // v3.2.86: 关闭主线程帧监控
+        try { playbackService?.setUiVisible(false) } catch (_: Exception) {}
         // [跨进程] 注销字幕广播接收器（下次 onResume 会重新注册）
         if (subtitleReceiverRegistered) {
             try {

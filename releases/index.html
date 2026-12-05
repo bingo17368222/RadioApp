@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.84 安装</title>
+<title>RadioApp v3.2.87 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,17 +95,18 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.84</div>
+  <div class="version">v3.2.87</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.84</h3>
+    <h3>更新内容 v3.2.87</h3>
     <ul>
-      <li>修复跳转后仍卡约 4 秒：日志确认新线程已生效、seek 已到位，卡点在播放器对本地大文件做精确跳转，内部耗时约 3.5 秒</li>
-      <li>跳转改为就近关键帧定位，避免跳转后长距离重新解码，大幅缩短停顿</li>
-      <li>跳转后的通知栏刷新移出主线程，避免通知构建占用主线程约 2 秒</li>
-      <li>跳转一开始就让预缓存下载让路，减少磁盘读取竞争</li>
+      <li>修复长节目加载后间歇性卡顿：数据库没有分段的 3 小时/6 小时节目，通知刷新会在主线程同步查库并重试等待，反复叠加成周期性卡顿</li>
+      <li>通知栏分段信息改为只读内存，主线程不再同步查库和等待；后台查询保留</li>
+      <li>新增性能日志：主线程帧间隔、通知与分段读取耗时、每秒巡检与进度保存耗时、内存水位</li>
+      <li>新增标题选择日志：记录目标日期与星期、候选来源、命中或放弃原因、最终写入数据库的日期与标题，用于判定晚间节目标题错配是否复现</li>
+      <li>以上日志随现有日志一起导出即可</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.84.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.87.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

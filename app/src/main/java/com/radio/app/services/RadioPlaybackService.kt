@@ -19,10 +19,12 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.support.v4.media.MediaMetadataCompat
+import android.view.Choreographer
 import android.view.KeyEvent
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
@@ -662,6 +664,51 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     // v3.2.51-fix: 播放计划缺当前日时的异步补拉防重入标志（主线程切歌路径触发）
     private val scheduleDayTopUpInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    // ==================== v3.2.86 性能埋点 ====================
+    // 目的：定位"3H/6H 加载后间歇性卡顿"是周期性任务、GC、IO 还是分段索引构建。
+    // 日志写入 category=perf（logs/perf/perf.log），随现有日志导出一起回传即可。
+    @Volatile private var uiVisible = false
+    private var lastFrameNanos = 0L
+    private var lastMemLogMs = 0L
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (lastFrameNanos > 0) {
+                val gapMs = (frameTimeNanos - lastFrameNanos) / 1_000_000L
+                if (uiVisible && cachedIsPlaying && gapMs in 150..3000) {
+                    writeServiceLog("perf", "FRAME_GAP ${gapMs}ms ep=${currentEpisode?.id} segs=${currentEpisode?.voiceSegments?.size ?: 0} state=$cachedPlaybackState")
+                }
+            }
+            lastFrameNanos = frameTimeNanos
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    /** PlayerActivity 前台/后台切换时调用，避免后台播放时把无帧间隔误判为卡顿。 */
+    fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
+        lastFrameNanos = 0L
+    }
+
+    private fun logPerfIfSlow(name: String, startMs: Long, thresholdMs: Long = 15L) {
+        val dt = SystemClock.elapsedRealtime() - startMs
+        if (dt >= thresholdMs) {
+            writeServiceLog("perf", "STAGE $name ${dt}ms thread=${Thread.currentThread().name} ep=${currentEpisode?.id} segs=${currentEpisode?.voiceSegments?.size ?: 0}")
+        }
+    }
+
+    private fun maybeLogMemory(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastMemLogMs < 30_000L) return
+        lastMemLogMs = now
+        try {
+            val rt = Runtime.getRuntime()
+            val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+            val totalMb = rt.totalMemory() / (1024 * 1024)
+            val maxMb = rt.maxMemory() / (1024 * 1024)
+            writeServiceLog("perf", "MEM used=${usedMb}MB total=${totalMb}MB max=${maxMb}MB ep=${currentEpisode?.id} segs=${currentEpisode?.voiceSegments?.size ?: 0} uiVisible=$uiVisible")
+        } catch (_: Exception) {}
+    }
+
     override fun onCreate() {
         super.onCreate()
         // v3.1.136: 注册播放服务实例到Application
@@ -676,6 +723,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         startProgressPolling()
         startNotificationProgressUpdater()
         startPositionSaver()
+        // v3.2.86: 主线程帧监控（仅在界面可见时记录）
+        Choreographer.getInstance().postFrameCallback(frameCallback)
         // 提升为前台服务，防止后台被杀
         // [v2.0.77] Issue 6 Fix: Mark foreground started so subsequent updates use notify() not startForeground()
         isForegroundService = true
@@ -2285,6 +2334,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 // v3.1.118: 将API返回的节目信息（duration、startTime、endTime、title等）持久化到数据库，
                 // 避免节目单列表显示未知时长，确保预缓存完整性检查能查到完整节目单
                 if (validNewEpisodes.isNotEmpty()) {
+                    // v3.2.87: 记录 API 路径最终写入数据库的 date 与 title，覆盖问题二盲区。
+                    validNewEpisodes.take(20).forEach { ep ->
+                        val d = (ep.broadcastAt ?: "").take(10)
+                        writePreCacheLog("TITLE_DB_WRITE targetDate=$targetDate source=api date=$d dow=${dayOfWeekOfDate(d)} title=${ep.title} id=${ep.id}")
+                    }
                     try {
                         RadioDatabaseHelper.getInstance(this@RadioPlaybackService).saveEpisodeInfos(validNewEpisodes)
                         writePreCacheLog("fetchMoreDaysForPreCache: saved ${validNewEpisodes.size} episodes to DB for $targetDate")
@@ -2449,6 +2503,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                     // [v2.1.6] Use stationId (not stationPart) in episode.id to match API format
                     // This prevents duplicate PCM files (e.g., sijiache-20240712-0700 vs henan-private-car-2024-07-12-0)
+                    // v3.2.87: 标题选择路径埋点，记录来源、日期与星期，便于下次直接判定是否复现。
+                    val targetDowLog = dayOfWeekOfDate(targetDate)
+                    var titleSource = ""
                     // v3.1.212-fix: 标题匹配。先按时间槽匹配，失败后按slotIdx取对应位置标题
                     var constructedTitle = savedList.firstOrNull {
                         val parts = it.audioUrl?.substringAfterLast("/")?.substringBefore(".")?.split("_") ?: emptyList()
@@ -2457,11 +2514,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         (it.broadcastAt ?: "").take(10) == targetDate &&
                             parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot
                     }?.title
+                    if (!constructedTitle.isNullOrBlank()) titleSource = "savedList-sameDate"
                     if (constructedTitle.isNullOrBlank() && slotIdx < savedList.size &&
                         savedList.all { (it.broadcastAt ?: "").take(10) == targetDate }) {
                         // v3.2.81-fix: 序号回退仅允许 savedList 全部属于目标日期时使用。
                         // savedList 是跨天数据时按 slotIdx 取标题会把别天节目安到本日期（污染根因之一）。
                         constructedTitle = savedList[slotIdx].title
+                        titleSource = "savedList-slotIdx"
                     }
                     // v3.1.279-fix: savedList无匹配（为空/跨天数据）时，从DB历史节目按时段反查真实标题，
                     // 避免构造版使用占位标题"节目"导致分段通知标题错误。
@@ -2470,8 +2529,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     if (constructedTitle.isNullOrBlank()) {
                         constructedTitle = queryTitleFromDbHistory(stationId, slot, targetDate)
                         if (constructedTitle.isNullOrBlank()) {
+                            titleSource = "placeholder"
                             writePreCacheLog("fetchMoreDaysForPreCache: no effective title for slot=$slot, using placeholder")
                         } else {
+                            titleSource = "dbHistory"
                             writePreCacheLog("fetchMoreDaysForPreCache: title for slot=$slot from DB history: $constructedTitle")
                         }
                     }
@@ -2534,6 +2595,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     } catch (_: Exception) {}
                     constructedCount++
                     writePreCacheLog("fetchMoreDaysForPreCache: constructed episode: ${constructedEp.id}, title=${constructedTitle ?: "节目"}, url=$constructedUrl")
+                    // v3.2.87: 记录最终写入数据库的 date 与 title（问题二错配判定依据）
+                    writePreCacheLog("TITLE_DECISION targetDate=$targetDate targetDow=$targetDowLog slot=$slot source=$titleSource title=${constructedEp.title} dbDate=${constructedEp.broadcastAt} urlDate=${newDateStr} id=${constructedEp.id}")
                 }
                 if (constructedCount > 0) {
                     addedAny = true
@@ -2641,19 +2704,34 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 val parts = url.substringAfterLast("/").substringBefore(".").split("_")
                 parts.size >= 4 && "${parts[2]}_${parts[3]}" == slot && isEffectiveTitle(ep.title)
             }
-            if (candidates.isEmpty()) return null
+            if (candidates.isEmpty()) {
+                writePreCacheLog("TITLE_DB targetDate=${targetDate.take(10)} dow=${dayOfWeekOfDate(targetDate.take(10))} slot=$slot candidates=0 result=giveUp(noCandidate)")
+                return null
+            }
             val targetDay = targetDate.take(10)
             val targetDow = dayOfWeekOfDate(targetDay)
+            // v3.2.87: 记录候选来源（来自哪天、星期几、标题），便于直接判断是否跨星期错配。
+            val sample = candidates.take(3).joinToString(" | ") {
+                "date=${(it.broadcastAt ?: "").take(10)} dow=${dayOfWeekOfDate((it.broadcastAt ?: "").take(10))} title=${it.title}"
+            }
+            writePreCacheLog("TITLE_DB targetDate=$targetDay dow=$targetDow slot=$slot candidates=${candidates.size} sample=[$sample]")
             // 1) 同月同日（往年同一天）优先
             candidates.firstOrNull { dayOfWeekOfDate((it.broadcastAt ?: "").take(10)) > 0 &&
                 (it.broadcastAt ?: "").take(10).take(5) == targetDay.take(5) }
-                ?.let { return it.title }
+                ?.let {
+                    writePreCacheLog("TITLE_DB hit=sameMonthDay srcDate=${(it.broadcastAt ?: "").take(10)} title=${it.title} targetDow=$targetDow")
+                    return it.title
+                }
             // 2) 同星期几（周日只允许取周日历史）
             if (targetDow > 0) {
                 candidates.firstOrNull { dayOfWeekOfDate((it.broadcastAt ?: "").take(10)) == targetDow }
-                    ?.let { return it.title }
+                    ?.let {
+                        writePreCacheLog("TITLE_DB hit=sameDow srcDate=${(it.broadcastAt ?: "").take(10)} title=${it.title} targetDow=$targetDow")
+                        return it.title
+                    }
             }
             // 3) 无同星期历史 → 放弃构造，防止把工作日排班标题安到周末
+            writePreCacheLog("TITLE_DB result=giveUp(noSameWeekday) targetDate=$targetDay dow=$targetDow slot=$slot")
             writePreCacheLog("queryTitleFromDbHistory: no same-weekday history for slot=$slot on $targetDay, skip construct")
             return null
         } catch (_: Exception) { return null }
@@ -4933,6 +5011,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun saveCurrentPosition() {
+        val perfT0 = SystemClock.elapsedRealtime()
+        try {
         if (isSeekingToPosition || pendingStartPosition >= 0) {
             // v2.4.37: Log why save is blocked for debugging
             writeServiceLog("playback", " saveCurrentPosition: BLOCKED (isSeekingToPosition=$isSeekingToPosition, pendingStartPosition=$pendingStartPosition)")
@@ -5012,6 +5092,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         getSharedPreferences("playback_positions", MODE_PRIVATE)
             .edit().putLong(episodeKey, pos).apply()
         writeServiceLog("playback", " saveCurrentPosition: SAVED pos=$pos for episodeId=$episodeKey")
+        } finally { logPerfIfSlow("saveCurrentPosition", perfT0, 20L) }
     }
 
     // v2.4.86: Clear saved position from BOTH SharedPreferences AND database when episode completes.
@@ -5198,7 +5279,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 如果分段数据不可用或全是模拟分段，返回空字符串。
      */
     private fun getCurrentSegmentDisplay(): String {
-        val segments = getSegmentList()
+        val perfT0 = SystemClock.elapsedRealtime()
+        try {
+        // v3.2.85: 该函数在每次通知刷新时被调用多次，必须只读内存分段。
+        // 根因：3H/6H 节目 DB 无分段，旧实现走 getSegmentList 第2步同步查库并
+        // Thread.sleep(100) 重试 2 次；每次通知刷新叠加多次调用，主线程被卡数秒，
+        // 表现为加载 3H/6H 后连列表滑动都卡，点击跳转后界面长时间无响应。
+        val segments = (currentEpisode?.voiceSegments ?: emptyList()).sortedBy { it.start }
         if (segments.isEmpty()) {
             writeServiceLog("notification", "getCurrentSegmentDisplay: segments empty, returning ''")
             return ""
@@ -5222,6 +5309,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             writeServiceLog("notification", "getCurrentSegmentDisplay: segmentIndex<0 after all fallbacks, pos=$currentPos, segCount=$totalSegments")
             ""
         }
+        } finally { logPerfIfSlow("getCurrentSegmentDisplay", perfT0, 5L) }
     }
 
     /**
@@ -5253,6 +5341,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun updateNotification(): Notification {
+        val perfT0 = SystemClock.elapsedRealtime()
+        try {
         writeServiceLog("notification", "updateNotification: title=$notificationTitle, subText=$notificationSubText, date=$notificationDate, timeRange=$notificationTimeRange, playing=${cachedIsPlaying}, userPaused=$userPaused, prepared=$prepared, contentHash=$lastNotificationContentHash")
         // [Issue 5 Fix] 构建通知栏前先刷新 MediaSession 元数据，避免显示上一集陈旧信息
         updateMediaSessionMetadata()
@@ -5388,6 +5478,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         notification.flags = notification.flags or Notification.FLAG_NO_CLEAR or Notification.FLAG_ONGOING_EVENT
         writeServiceLog("notification", "updateNotification: AFTER notify - title='$notificationTitle', fullSubText='${buildNotificationSubText()}', date='$notificationDate', timeRange='$notificationTimeRange'")
         return notification
+        } finally { logPerfIfSlow("updateNotification", perfT0) }
     }
 
     /**
@@ -5513,6 +5604,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * minimal布局已添加progress_area并正确设置可见性。
      */
     private fun updateNotificationProgressOnly() {
+        val perfT0 = SystemClock.elapsedRealtime()
+        try {
         val pos = getCurrentPosition()
         val dur = if (!isLive) getSafeDuration() else 0L
         val rawPlayerDur = cachedDuration
@@ -5800,6 +5893,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             // v2.4.117: removed — forceNotificationUpdate=true is sufficient
             notifyNotification()
         }
+        } finally { logPerfIfSlow("updateNotificationProgressOnly", perfT0) }
     }
 
     /**
@@ -8259,6 +8353,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun getSegmentList(): List<VoiceSegment> {
+        val perfT0 = SystemClock.elapsedRealtime()
+        try {
         val episode = currentEpisode
         val segments = episode?.voiceSegments
 
@@ -8285,8 +8381,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
 
         // 第2步：尝试从数据库加载真实分段
+        // v3.2.85: 主线程禁止查库 + Thread.sleep 重试。DB 无分段的长节目会让每次
+        // 通知/位置刷新都阻塞主线程 200ms 以上，累积成持续卡顿。
         val episodeId = episode?.id
-        if (!episodeId.isNullOrBlank()) {
+        if (!episodeId.isNullOrBlank() && Looper.myLooper() != Looper.getMainLooper()) {
             try {
                 // v3.1.124: 处理跨天节目ID（以"-cross"结尾）
                 val queryId = if (episodeId.endsWith("-cross")) {
@@ -8362,6 +8460,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // 保存到内存，避免后续调用再次回退到第4步
         currentEpisode?.voiceSegments = result
         return result
+        } finally { logPerfIfSlow("getSegmentList", perfT0, 10L) }
     }
 
     fun jumpToNextSegment() {
@@ -9390,6 +9489,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun startAutoSkipCheck() {
         stopAutoSkipCheck()
         autoSkipRunnable = Runnable {
+            val perfT0 = SystemClock.elapsedRealtime()
             run {
                 // v3.2.83: 主线程只读缓存快照，不再每秒直接读 Player（原先会卡 playerLock）。
                 if (cachedIsPlaying && !isLive) {
@@ -9420,6 +9520,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                 }
             }
+            logPerfIfSlow("autoSkipCheck", perfT0, 20L)
+            maybeLogMemory()
             // v2.4.184: Always schedule the next check exactly once per iteration.
             // Previously the skipped branch also scheduled a runnable, causing the
             // runnable count to double every second and eventually ANR the main thread.
@@ -9580,6 +9682,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         progressRunnable?.let { progressHandler?.removeCallbacks(it) }
         notificationRunnable?.let { notificationHandler?.removeCallbacks(it) }
         positionSaveRunnable?.let { positionSaveHandler?.removeCallbacks(it) }
+        try { Choreographer.getInstance().removeFrameCallback(frameCallback) } catch (_: Exception) {}
         // [v2.4.13] Stop subtitle patrol
         if (::subtitlePatrolHandler.isInitialized) {
             subtitlePatrolHandler.removeCallbacks(subtitlePatrolRunnable)
