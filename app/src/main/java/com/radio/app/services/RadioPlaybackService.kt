@@ -311,6 +311,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     // v2.4.182: Offload log writes to a background thread so notification/segment buttons
     // don't block the main thread with synchronous file I/O.
     private val logExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    // v3.2.84: 通知构建/刷新专用后台线程。MIUI 上 RemoteViews 构建 + notify 实测约 2 秒，
+    // 在 seekTo 同步路径里会直接卡住主线程（v3.2.83 jitter 日志 30.343→32.407）。
+    private val notifyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     // v3.2.82-fix: 最近一次 seek 时间戳，seek 后 5 秒内暂停预缓存下载（磁盘 IO 让路）。
     @Volatile
@@ -881,6 +884,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
                             .setLoadControl(loadControl)
                             .build()
+                        // v3.2.84: 本地 87MB 长音频用默认 EXACT seek 时，p.seekTo 在 Player 线程
+                        // 内部耗时 3.5 秒（v3.2.83 日志：cachedPosition 30.55~34.06 冻结）。
+                        // 改为就近关键帧定位，避免 seek 后长距离重解码；音频误差通常小于 1 秒。
+                        newPlayer.setSeekParameters(com.google.android.exoplayer2.SeekParameters.CLOSEST_SYNC)
                         newPlayer.addListener(object : Player.Listener {
                         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                             super.onPositionDiscontinuity(oldPosition, newPosition, reason)
@@ -900,7 +907,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                         Log.d(TAG, "[${com.radio.app.RadioApplication.appVersionTag()}] onPositionDiscontinuity: still seeking, actualPos=$actualPos < target-2000=${seekTargetPosition-2000}, keeping isSeekingToPosition=true")
                                     }
                                     runOnPlayerThread { player?.playWhenReady = true }
-                                    notifyNotification()
+                                    notifyAsync()
                                     startPositionSaver()
                                 } else {
                                     safeUpdatePosition(actualPos)
@@ -1274,6 +1281,21 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             val result = ok
             mainHandler.post { onResult?.invoke(result) }
+        }
+    }
+
+    /** v3.2.84: 通知刷新放到后台串行线程，避免 seek 同步路径阻塞主线程。 */
+    private fun notifyAsync() {
+        try {
+            notifyExecutor.execute {
+                try {
+                    notifyNotification()
+                } catch (e: Exception) {
+                    Log.w(TAG, "notifyAsync failed: ${e.message}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "notifyAsync submit failed: ${e.message}")
         }
     }
 
@@ -7076,12 +7098,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val gen = ++seekGeneration
             scheduleSeekTimeout(gen)
             pendingSeekSavePos = pos
+            // v3.2.84: 发起 seek 时就让预缓存让路，覆盖 p.seekTo 内部耗时窗口。
+            lastSeekAtMs = System.currentTimeMillis()
             writeServiceLog("playback", " seekTo: immediate seek to $pos (prepared=true)")
             playerSeekTo(pos) { ok ->
                 if (gen != seekGeneration) return@playerSeekTo
                 if (ok) {
-                    // 真正 seek 成功后才为预缓存让路（5 秒内暂停下载，减少磁盘竞争）。
-                    lastSeekAtMs = System.currentTimeMillis()
                     writeServiceLog("playback", " seekTo: player accepted seek to $pos, awaiting position verification")
                     // 兜底校验：若不再回调 discontinuity，600ms 后按快照位置确认一次。
                     mainHandler.postDelayed({
@@ -7107,9 +7129,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             positionRestoreRequested = true
             writeServiceLog("playback", " seekTo: queued seek to $pos (prepared=$prepared, will apply on STATE_READY)")
         }
-        // v3.1.2: seekTo 后刷新通知，修复跳转片段后通知栏状态/进度不更新
+        // v3.1.2: seekTo 后刷新通知，修复跳转片段后通知栏状态/进度不更新。
+        // v3.2.84: 通知构建在 MIUI 上实测约 2 秒，必须移出主线程，否则点击跳转后 UI 继续卡。
         forceNotificationUpdate = true
-        notifyNotification()
+        notifyAsync()
     }
     fun skipForward() {
         if (isLive) return
@@ -9570,6 +9593,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         mediaSession?.release()
         mediaSession = null
         serviceScope.cancel()
+        try { notifyExecutor.shutdownNow() } catch (_: Exception) {}
         // v3.2.83: release 必须在 Player 线程执行；随后 quitSafely 会先跑完已排队的 release。
         cancelSeekTimeout()
         val playerToRelease = player
