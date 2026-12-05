@@ -1373,7 +1373,11 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 val dow = dayOfWeekOfDate(date)
                 val constructed = isConstructedRowForCleanup(id, ti, url, date)
                 val realDows = titleDows[st]?.get(ti)
-                val misdated = realDows != null && dow > 0 && !realDows.contains(dow)
+                // v3.2.90: misdated 只用于清理周末行。真实历史样本可能稀疏，
+                // 旧条件会据此误删正常工作日节目（实测一次删除 548 条工作日行），
+                // 工作日排班本身是可靠基线，不再参与 misdated 删除。
+                val misdated = realDows != null && realDows.isNotEmpty() &&
+                    (dow == 1 || dow == 7) && !realDows.contains(dow)
                 // v3.2.89: 周末行若与工作日排班的(时段,标题)完全一致，判为工作日节目单搬到周末。
                 val slot = extractSlotFromUrlForCleanup(url)
                 val weekdayMisfit = dow in 1..7 && (dow == 1 || dow == 7) && slot != null &&

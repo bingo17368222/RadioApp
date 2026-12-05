@@ -207,6 +207,14 @@ class RadioApplication : Application() {
                 val db2 = com.radio.app.database.RadioDatabaseHelper.getInstance(this)
                 val removed = db2.cleanupMisdatedConstructedEpisodes()
                 cleanupPrefs.edit().putString("done_version", currentVersionName).apply()
+                // v3.2.90: 清理会删除 DB 行，必须让持久化的节目列表缓存失效，
+                // 否则界面仍显示清理前的旧列表（表现为工作日时段消失、需手动刷新才回来）。
+                if (removed > 0) {
+                    try {
+                        getSharedPreferences("episode_list", MODE_PRIVATE).edit().remove("list").apply()
+                        getSharedPreferences("episode_list_cache", MODE_PRIVATE).edit().remove("episodes").apply()
+                    } catch (_: Exception) {}
+                }
                 android.util.Log.w("RadioApplication", "v3.2.81: 启动清理周末污染构造版 $removed 条")
             }
         } catch (e: Exception) {
