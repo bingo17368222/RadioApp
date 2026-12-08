@@ -72,6 +72,13 @@
 - 每次改完代码/页面，必须在交付前把改动 commit 并 push 到 GitHub（`git add` 相关源码文件 → `git commit` → `git push origin main`）。
 - 注意 `.apk` 构建产物已被 `.gitignore` 忽略（`releases/*.apk`），只备份源码，不要提交 APK。
 
+## 构建与汇报铁律（2026-12-08 用户固定要求，每次构建必须遵守）
+1. **构建必须前台直跑，一条命令到底**：`cd /workspace/radioapp && ./gradlew assembleRelease --console=plain > /workspace/build-<版本>.log 2>&1; echo EXIT=$?`。**禁止 sleep 60/90/180 分段轮询**（实测曾因此慢 40 分钟）。
+2. **日志一律写 /workspace，禁止写 /tmp**（/tmp 会被清理，曾因此丢失日志）。
+3. 若前台命令被工具轮询超时掐断：改为 `run_in_background` 启动**一次**，之后**只发一条短命令**看 `tail -20` 和 APK 是否存在，**不要连着 sleep**。
+4. **每次交付必须同时给出**：实际执行的命令、日志里的 `BUILD SUCCESSFUL`/`BUILD FAILED` 原文、APK 绝对路径和字节数。**没调用工具就不许说"已构建""已推送"**（工具证据是硬要求，禁止凭记忆编造构建结果）。
+5. **失败时贴日志里第一条 `e:` 或 `FAILURE` 原文**，不许只给结论。
+
 ## 执行顺序
 每次改动后，按此顺序完成后再向用户汇报：
 1. 运行 `./gradlew assembleRelease`（自动执行铁律 000 硬校验 `verifyApkDelivery`：复制 APK 到工作区根目录 `/workspace/RadioApp-v<版本号>.apk` + 校验发布页唯一链接，校验失败构建即失败）
