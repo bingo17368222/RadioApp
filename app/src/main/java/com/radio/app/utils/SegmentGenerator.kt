@@ -1231,7 +1231,7 @@ object SegmentGenerator {
             for ((a, b) in rescued) {
                 if (a > cur) pieces.add(seg.copy(start = cur, end = a, hasVoice = false, label = seg.label))
                 if (b > a) {
-                    pieces.add(VoiceSegment(start = a, end = b, hasVoice = true, label = "干货", isSimulated = true))
+                    pieces.add(VoiceSegment(start = a, end = b, hasVoice = true, label = "干货", isSimulated = false))
                     rescuedCount++
                 }
                 cur = maxOf(cur, b)
@@ -1289,7 +1289,7 @@ object SegmentGenerator {
                 for (p in pieces) {
                     if (p.hasVoice && a >= p.start && b <= p.end && (b - a) >= minLen) {
                         if (a > p.start) newPieces.add(p.copy(start = p.start, end = a, hasVoice = true, label = p.label))
-                        newPieces.add(VoiceSegment(start = a, end = b, hasVoice = false, label = "歌曲", isSimulated = true))
+                        newPieces.add(VoiceSegment(start = a, end = b, hasVoice = false, label = "歌曲", isSimulated = false))
                         if (b < p.end) newPieces.add(p.copy(start = b, end = p.end, hasVoice = true, label = p.label))
                         added = true
                     } else {
@@ -1458,7 +1458,7 @@ object SegmentGenerator {
                 for (p in pieces) {
                     if (p.hasVoice && a >= p.start && b <= p.end) {
                         if (a > p.start) newPieces.add(p.copy(start = p.start, end = a, hasVoice = true, label = p.label))
-                        newPieces.add(VoiceSegment(start = a, end = b, hasVoice = false, label = "歌曲", isSimulated = true))
+                        newPieces.add(VoiceSegment(start = a, end = b, hasVoice = false, label = "歌曲", isSimulated = false))
                         if (b < p.end) newPieces.add(p.copy(start = b, end = p.end, hasVoice = true, label = p.label))
                         added = true
                     } else {
@@ -1973,7 +1973,7 @@ object SegmentGenerator {
                     val oEnd = minOf(vr.second, seg.end)
                     val overlap = oEnd - oStart
                     if (overlap in VAD_RESCUE_MIN_MS..MAX_SPEECH_RESCUE_MS) {
-                        VoiceSegment(start = oStart, end = oEnd, hasVoice = true, label = "干货", isSimulated = true)
+                        VoiceSegment(start = oStart, end = oEnd, hasVoice = true, label = "干货", isSimulated = false)
                     } else null
                 }
                 .distinctBy { it.start to it.end }
@@ -5439,6 +5439,23 @@ object SegmentGenerator {
         }
         if (relabelCount > 0) {
             fixLog.append("R4修正${relabelCount}个非法标签; ")
+        }
+
+        // ---------- R5: 模拟标记归一（v3.2.91-fix，铁律0 R1 的显示层保障） ----------
+        // 根因：UI/DB 读取统一执行 filter { !it.isSimulated }（EpisodesFragment/PlayerActivity 等 8 处），
+        // 而三层分段的抢救线（水段内抢救讲话、VAD锚点抢救）与切歌线曾误用 isSimulated=true
+        // 标记真实分析产出的段——这些段被显示层过滤后，前后段之间留下空洞，
+        // 表现为"分段时间不连续"。最终结果里的段都是分析产出（含兜底段），一律归一为 false，
+        // 否则铁律0 R1（时间轴连续）在显示层被破坏。
+        var simNormalizeCount = 0
+        for (seg in segments) {
+            if (seg.isSimulated) {
+                seg.isSimulated = false
+                simNormalizeCount++
+            }
+        }
+        if (simNormalizeCount > 0) {
+            fixLog.append("R5归一${simNormalizeCount}个模拟标记段; ")
         }
 
         // ---------- R1: 时间轴连续性（塞入静音补洞；仅记录无法覆盖首尾边界） ----------

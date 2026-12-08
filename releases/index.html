@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.90 安装</title>
+<title>RadioApp v3.2.91 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,17 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.90</div>
+  <div class="version">v3.2.91</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.90</h3>
+    <h3>更新内容 v3.2.91</h3>
     <ul>
-      <li>修复工作日时段被误删：旧规则用稀疏历史样本判断星期，实测一次会删掉 548 条正常工作日节目</li>
-      <li>星期不符的清理改为只作用于周末行，工作日排班作为可靠基线不再参与删除</li>
-      <li>清理删除数据后同步失效节目列表缓存，避免界面继续显示清理前的旧列表</li>
-      <li>周末晚间标题清理继续生效，工作日节目无需手动刷新即可正常显示</li>
+      <li>修复三层分段时间不连续：抢救出来的讲话段、切出的歌曲段被错误标记为"模拟段"，界面读取时统一过滤导致这些段消失、留下时间空洞</li>
+      <li>源头修正三处标记误用（水段内抢救讲话、VAD锚点抢救、边界切歌）</li>
+      <li>硬校验新增 R5 规则：最终结果一律清除模拟标记，确保界面分段首尾相接无空洞</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.90.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.91.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
