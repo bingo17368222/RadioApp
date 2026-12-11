@@ -1798,12 +1798,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val delayPartialMode = settings.delayPlayDownloadMode != "full"
         var delayTarget: Episode? = null
         var delayTargetFile: String? = null
+        var delayTargetOrdinal = 0
         var delayScanDisliked = 0
         var delaySwitchCount = 0
         var delayFirstOfDaySkipped = 0
         var delayAlreadyCached = 0
         var delayFailedSkipped = 0
         val delaySwitchDesc = mutableListOf<String>()
+        val delayRemaining = mutableListOf<String>()
         if (delayPlayEnabled) {
             // 每个日期在列表中的首档位置，用于判断"当天首档 disliked 不备"
             val dayFirstIndex = HashMap<String, Int>()
@@ -1827,17 +1829,33 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     (settings.isDisliked(prev.id) || settings.isDislikedByTitle(prev.stationId, prev.title))
                 // 连续 disliked 的后一个不是切换点，不准备
                 if (prevDisliked) continue
+                // v3.2.104: 一次遍历出全部"喜欢→不喜欢"切换点，按时间顺序逐个准备：
+                // 已缓存/已打标的跳过，失败的记黑名单后继续下一个，本轮取第一个未备切换点。
                 delaySwitchCount++
-                if (delaySwitchDesc.size < 12) {
+                if (delaySwitchDesc.size < 15) {
                     delaySwitchDesc.add("${ep.title}(${ep.id})←前档${prev?.title ?: "无"}(${prev?.id ?: "-"})")
                 }
-                if (delayTarget != null) continue
                 val f = extractCacheFileName(ep.audioUrl)
-                if (f.isBlank()) continue
-                if (isPreCacheFailedNow(f)) { delayFailedSkipped++; continue }
-                if (f in cachedNames) { delayAlreadyCached++; continue }
-                delayTarget = ep
-                delayTargetFile = f
+                if (f.isBlank()) {
+                    delayRemaining.add("${ep.title}(${ep.id})[文件名无效]")
+                    continue
+                }
+                if (f in cachedNames) {
+                    delayAlreadyCached++
+                    continue
+                }
+                if (isPreCacheFailedNow(f)) {
+                    delayFailedSkipped++
+                    delayRemaining.add("${ep.title}(${ep.id})[下载失败黑名单]")
+                    continue
+                }
+                if (delayTarget == null) {
+                    delayTarget = ep
+                    delayTargetFile = f
+                    delayTargetOrdinal = delaySwitchCount
+                } else {
+                    delayRemaining.add("${ep.title}(${ep.id})")
+                }
             }
         }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
@@ -1923,16 +1941,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             } else {
                 writePreCacheLog("DELAY-PLAY: 本轮未识别到 喜欢→不喜欢 切换点（没有 liked→disliked 的相邻档）")
             }
+            val remainingDesc = if (delayRemaining.isEmpty()) "无" else
+                delayRemaining.take(10).joinToString(" | ") + (if (delayRemaining.size > 10) " 等共${delayRemaining.size}个" else "")
+            writePreCacheLog("DELAY-PLAY: 切换点总数=$delaySwitchCount, 已备(已缓存/已打标)=$delayAlreadyCached, " +
+                    "本轮准备第${if (delayTarget != null) delayTargetOrdinal else 0}个, 剩余未备=${delayRemaining.size}个: $remainingDesc")
             writePreCacheLog("DELAY-PLAY: 名额口径——普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
             val dt = delayTarget
             val df = delayTargetFile ?: ""
             if (dt == null || df.isBlank()) {
                 writePreCacheLog("DELAY-PLAY: 切换点均已缓存或不可用，本轮无需准备延播缓存")
             } else if (delayPartialMode) {
-                writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, 只下前5分钟, 播完即删")
+                writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, " +
+                        "切换点序号=${delayTargetOrdinal}/$delaySwitchCount, 只下前5分钟, 播完即删")
                 return PreCacheTargetResult(dt, futureCachedCount, DelayCacheKind.PARTIAL)
             } else if (futureCachedCount + fullDelayCached < targetCount) {
-                writePreCacheLog("DELAY-PLAY: 方式=D 整档下载(延播缓存计入普通名额 ${futureCachedCount + fullDelayCached + 1}/$targetCount), ep=${dt.id}, file=$df")
+                writePreCacheLog("DELAY-PLAY: 方式=D 整档下载(延播缓存计入普通名额 ${futureCachedCount + fullDelayCached + 1}/$targetCount), ep=${dt.id}, file=$df, " +
+                        "切换点序号=${delayTargetOrdinal}/$delaySwitchCount")
                 return PreCacheTargetResult(dt, futureCachedCount, DelayCacheKind.FULL)
             } else {
                 writePreCacheLog("DELAY-PLAY: 方式=D 整档下载但名额已满(futureCachedCount=$futureCachedCount + 整档延播=$fullDelayCached >= targetCount=$targetCount)，本轮跳过延播预下载")
@@ -8993,6 +9017,21 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     fun jumpToNextSegment() {
+        // v3.2.104: 延播 5 分钟期间"下一段"不再按整档 15 分钟分段 seek（那会 seek 到 A 半档缓存
+        // 不可读区域，触发 onPlayerError 换网络 URL 从 0 在线播整档），而是直接结束延播、
+        // 清 5 分钟定时器、删延播缓存，然后按播放计划接下一档。
+        if (delayPlayActive) {
+            val cacheFile = delayPlayCacheFileName
+            writeServiceLog("notification", "jumpToNextSegment: 延播进行中 -> 结束延播并接下一档, " +
+                    "延播节目=${delayPlayEpisodeId}, 删除缓存=${cacheFile ?: "无"}")
+            writeNotifDetailLog("delayPlay: 用户点下一段，结束延播并接下一档（删除缓存=${cacheFile ?: "无"}）")
+            delayPlayActive = false
+            delayPlayRunnable?.let { delayPlayHandler.removeCallbacks(it) }
+            delayPlayRunnable = null
+            releaseDelayPlayCache()
+            autoPlayNextEpisode(skipDelayPlay = true)
+            return
+        }
         val now = System.currentTimeMillis()
         // v2.4.179: Debounce rapid clicks to avoid seek storms.
         if (now - lastSegmentNavTime < SEGMENT_NAV_DEBOUNCE_MS && lastSegmentNavTime > 0) {
@@ -10036,6 +10075,24 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
     }
 
+    /** v3.2.103: 界面展示用的结论文案（不含 A/D 字样）；日志仍用 delayTestAVerdict() 保留 A方案= 字段。 */
+    private fun delayTestAVerdictUi(playbackOk: Boolean): String {
+        return when {
+            delayTestPartialOk && playbackOk ->
+                "部分下载可用（下载 ${delayTestDownloadedBytes} 字节后播放正常）"
+            delayTestPartialOk ->
+                "部分下载不可用（下载 ${delayTestDownloadedBytes} 字节后播放失败）"
+            delayTestPartialFailed ->
+                "部分下载不可用（下载失败，本次已改用整档下载）"
+            delayTestReusedPartial && playbackOk ->
+                "部分下载可用（复用已有 5 分钟缓存，未验证下载链路，文件 ${delayTestReusedBytes} 字节）"
+            delayTestReusedPartial ->
+                "部分下载不可用（已有 5 分钟缓存播放失败，文件 ${delayTestReusedBytes} 字节）"
+            else ->
+                "未验证部分下载（当前为整档缓存或整档下载模式）"
+        }
+    }
+
     /**
      * v3.2.102: 判断复用的缓存是否"体积明显小于整档"的 A 半档缓存。
      * 电台音频约 64kbps（≈8KB/s），用整档估算的 30% 作阈值；拿不到时长时退回 20MB 阈值。
@@ -10130,7 +10187,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     delayTestReusedPartial = isLikelyDelayPartialCache(target, reusedSize)
                     writeDelayTestLog("CACHE: 复用已有缓存 file=$fileName, size=$reusedSize 字节, 判定=${if (delayTestReusedPartial) "A 半档缓存(体积明显小于整档)" else "整档缓存"}")
                 } else {
-                    broadcastDelayTestStatus("downloading", "测试目标：${target.title}\n正在下载缓存（${if (mode == "partial") "A 部分下载" else "D 整档"}）…")
+                    broadcastDelayTestStatus("downloading", "测试目标：${target.title}\n正在下载缓存（${if (mode == "partial") "只下载前 5 分钟" else "下载整档节目"}）…")
                     var ok = false
                     if (mode == "partial") {
                         ok = downloadDelayPlayPartial(target.audioUrl, fileName, f)
@@ -10312,10 +10369,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
         // 延播专用缓存按规则删除（测试完也删）
         releaseDelayPlayCache()
+        val uiVerdict = delayTestAVerdictUi(reason == "正常满5分钟")
         val msg = if (isError) {
-            "测试失败：$reason\n$detail\n$verdict"
+            "测试失败：$reason\n$detail\n$uiVerdict"
         } else {
-            "测试结束：$reason（播放到 ${posSec}s）\n$verdict"
+            "测试结束：$reason（播放到 ${posSec}s）\n$uiVerdict"
         }
         broadcastDelayTestStatus(if (isError) "error" else "done", msg)
     }
@@ -10556,6 +10614,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
     }
     fun jumpToPrevSegment() {
+        // v3.2.104: 延播 5 分钟期间"上一段"= 回到这 5 分钟开头（0s），不按整档分段回退。
+        if (delayPlayActive) {
+            writeServiceLog("notification", "jumpToPrevSegment: 延播进行中 -> seekTo(0) 回到 5 分钟开头, " +
+                    "延播节目=${delayPlayEpisodeId}")
+            lastSegmentNavTarget = -1L
+            lastSegmentNavTime = System.currentTimeMillis()
+            seekTo(0)
+            return
+        }
         val now = System.currentTimeMillis()
         // v2.4.179: Debounce rapid clicks to avoid seek storms.
         if (now - lastSegmentNavTime < SEGMENT_NAV_DEBOUNCE_MS && lastSegmentNavTime > 0) {

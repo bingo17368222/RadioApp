@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.102 安装</title>
+<title>RadioApp v3.2.104 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.102</div>
+  <div class="version">v3.2.104</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.102</h3>
+    <h3>更新内容 v3.2.104</h3>
     <ul>
-      <li>延播测试记录用户快进/快退（SEEK 日志），停滞与「位置/耗时一致性」判定排除 seek 跳变，不再把快进误判成异常</li>
-      <li>复用缓存也给出结论：识别为 A 半档缓存且播满 300 秒时，结论写「可用（复用 A 半档缓存，未验证下载链路）」</li>
-      <li>长按「立即测试延播」可强制删除目标缓存并重新走一次 A 下载，用于验证下载链路，日志记录删除字节数与实际下载字节数</li>
+      <li>设置页「延播 5 分钟」文案去掉字母代号，统一为「只下载前 5 分钟」「下载整档节目」；测试结论改为「部分下载可用 / 不可用（原因）」</li>
+      <li>延播期间点「下一段」= 结束延播并按播放计划直接接下一档；点「上一段」= 回到这 5 分钟开头，不再按整档分段跳</li>
+      <li>延播专用缓存遍历当前节目单内全部「喜欢→不喜欢」切换点，按时间顺序逐个准备，日志输出切换点总数、已备数、本轮序号与剩余清单</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.102.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.104.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

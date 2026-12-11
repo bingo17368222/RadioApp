@@ -269,7 +269,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="开启：只下载延播节目开头 5 分钟约 8 MB 的数据（A 部分下载，省流量）；关闭：整档下载（D，适合网络不稳定）"
+                    android:text="开启：只下载延播节目开头 5 分钟约 8 MB 的数据（省流量）；关闭：下载整档节目（适合网络不稳定时使用）"
                     android:textColor="?attr/appTextSecondary"
                     android:textSize="12sp"
                     android:layout_marginTop="2dp" />
@@ -287,7 +287,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="未测试：点按钮按当前缓存方式准备目标并试播 5 分钟，结束自动回到原节目与原位置；长按按钮 = 强制删除目标缓存并重新下载（验证 A 下载链路）"
+                android:text="未测试：点按钮按当前缓存方式准备目标并试播 5 分钟，结束自动回到原节目与原位置；长按按钮 = 强制删除目标缓存并重新下载（验证下载链路）"
                 android:textColor="?attr/appTextSecondary"
                 android:textSize="12sp" />
             <View
