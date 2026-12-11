@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.104 安装</title>
+<title>RadioApp v3.2.105 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,26 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.104</div>
+  <div class="version">v3.2.105</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.104</h3>
+    <h3>更新内容 v3.2.105</h3>
     <ul>
-      <li>设置页「延播 5 分钟」文案去掉字母代号，统一为「只下载前 5 分钟」「下载整档节目」；测试结论改为「部分下载可用 / 不可用（原因）」</li>
-      <li>延播期间点「下一段」= 结束延播并按播放计划直接接下一档；点「上一段」= 回到这 5 分钟开头，不再按整档分段跳</li>
-      <li>延播专用缓存遍历当前节目单内全部「喜欢→不喜欢」切换点，按时间顺序逐个准备，日志输出切换点总数、已备数、本轮序号与剩余清单</li>
+      <li>补充「延播 5 分钟」详细使用帮助：本页说明 + 仓库 README + App 内「详细帮助」同步更新</li>
+      <li>覆盖触发条件、延播期间行为、缓存与名额规则、测试入口、下一段/上一段语义与排查建议</li>
+      <li>仅文档与帮助文案更新，播放与缓存逻辑不变</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.104.apk" class="download-btn" download>📥 下载安装</a>
+  <div class="changelog">
+    <h3>使用说明：延播 5 分钟</h3>
+    <ul>
+      <li>当前节目播完、下一档是「不喜欢」且它是「喜欢节目之后紧接的那一档」时，自动播该档前 5 分钟再按计划接下一档</li>
+      <li>延播节目不进播放计划、不写播放进度（记入播放历史）；期间不自动生成 PCM/字幕/分段，手动点仍可执行</li>
+      <li>预缓存会提前准备节目单里所有「喜欢→不喜欢」切换点；「只下载前 5 分钟」约 8MB 不占缓存名额，关闭则整档下载占名额；播完即删</li>
+      <li>设置里「立即测试延播」：点按用现有缓存试播，长按删缓存重新下载再测；测试不写进度，结束回到原节目和位置</li>
+      <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
+    </ul>
+  </div>
+  <a href="RadioApp-v3.2.105.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
