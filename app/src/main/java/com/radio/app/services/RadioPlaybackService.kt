@@ -104,6 +104,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
         const val ACTION_CANCEL_PCM_PREGEN = "com.radio.app.CANCEL_PCM_PREGEN"
 
+        // v3.2.101: 设置页「立即测试延播」入口（动作 + 状态回传广播）
+        const val ACTION_DELAY_TEST = "com.radio.app.DELAY_TEST"
+        const val ACTION_DELAY_TEST_STOP = "com.radio.app.DELAY_TEST_STOP"
+        const val BROADCAST_DELAY_TEST_STATUS = "com.radio.app.DELAY_TEST_STATUS"
+        const val EXTRA_DELAY_TEST_STAGE = "delay_test_stage"
+        const val EXTRA_DELAY_TEST_MESSAGE = "delay_test_message"
+
         val pcmPregenCancelFlags: MutableMap<String, Boolean> = ConcurrentHashMap()
 
         // v3.1.262: PCM生成失败时间戳缓存（key=episodeId → 最近一次PCM生成失败时间）。
@@ -285,6 +292,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     @Volatile private var delayPlayCacheFileName: String? = null
     private val delayPlayHandler = Handler(Looper.getMainLooper())
     private var delayPlayRunnable: Runnable? = null
+    // v3.2.101: 延播 5 分钟测试入口状态（设置页「立即测试延播」）
+    @Volatile private var delayTestActive = false
+    private var delayTestTargetId: String? = null
+    private var delayTestTargetTitle: String? = null
+    private var delayTestBeforeEpisode: Episode? = null
+    private var delayTestBeforePosition = 0L
+    private var delayTestBeforeWasPlaying = false
+    private var delayTestFile: File? = null
+    private var delayTestStartAtMs = 0L
+    private var delayTestPartialOk = false
+    private var delayTestPartialFailed = false
+    private var delayTestLastPosMs = -1L
+    private var delayTestLastPosChangeAt = 0L
+    private var delayTestLastLoggedSec = -1
+    private var delayTestTickRunnable: Runnable? = null
+    private val delayTestHandler = Handler(Looper.getMainLooper())
     private var bufferPercent = 0
     private var prepared = false
     // [v2.0.94] Flag to prevent getSafeDuration() from using stale player.duration during episode switch.
@@ -1091,6 +1114,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                 val errMsg = try { error.message ?: "unknown error" } catch (_: Exception) { "unknown error" }
                                 Log.e(TAG, "ExoPlayer error: $errMsg")
                                 writeServiceLog("playback", "onPlayerError: $errMsg, retryCount=$errorRetryCount")
+                                // v3.2.101: 延播测试期间不重试、不回退在线 URL——直接判定 A 方案是否可用
+                                if (delayTestActive) {
+                                    val codeName = try { error.errorCodeName } catch (_: Exception) { "?" }
+                                    prepared = false
+                                    writeDelayTestLog("FAIL: 播放异常 code=$codeName, message=$errMsg, " + delayTestAVerdict(false))
+                                    try {
+                                        val broken = player
+                                        player = null
+                                        runOnPlayerThread {
+                                            try { broken?.stop(); broken?.clearMediaItems() } catch (_: Exception) {}
+                                            try { broken?.release() } catch (_: Exception) {}
+                                        }
+                                    } catch (_: Exception) {}
+                                    finishDelayPlayTest("播放异常", "code=$codeName: $errMsg", true)
+                                    return@post
+                                }
                                 prepared = false
                                 // v2.4.111: Clear episodeSwitching on player error so that
                                 // saveCurrentPosition() resumes working during error recovery.
@@ -6658,6 +6697,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     val sec = intent.getIntExtra(EXTRA_SEEK_SEC, 0)
                     seekToSec(sec)
                 }
+                // v3.2.101: 设置页「立即测试延播」/「停止延播测试」
+                ACTION_DELAY_TEST -> startDelayPlayTest()
+                ACTION_DELAY_TEST_STOP -> stopDelayPlayTest()
             }
         }
         return START_STICKY
@@ -6991,7 +7033,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         live: Boolean,
         startPositionMs: Long = -1L,
         trustExplicitStartPos: Boolean = false,  // v3.1.229-fix: 用户显式指定位置(如历史点击)时信任传入值，跳过prefs覆盖
-        delayPlay: Boolean = false  // v3.2.93: 本次切换是延播 5 分钟启动（不重建/推动播放计划）
+        delayPlay: Boolean = false,  // v3.2.93: 本次切换是延播 5 分钟启动（不重建/推动播放计划）
+        skipHistory: Boolean = false  // v3.2.101: 延播测试切换不写播放历史（避免测试污染真实数据）
     ) {
         // [v2.3.2] Null-safety: episode can be null in rare race conditions
         if (episode == null) {
@@ -7131,7 +7174,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // 导致自动连播进入的节目不进播放历史（BROADCAST_EPISODE_CHANGED 未被接收）。
         // playEpisode 是所有播放路径（手动/续播/上一集下一集/自动连播/跨天）的唯一入口，
         // 在此切集时写历史即可保证后台连播的每一集都被记录。仅当真正切换节目时记录。
-        if (!isSameEpisode) {
+        if (!isSameEpisode && !skipHistory) {
             val historyPos = if (startPositionMs >= 0) startPositionMs else 0L
             try {
                 PlayHistoryUtils.recordHistory(this, episode, historyPos)
@@ -9775,8 +9818,64 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val cur = currentEpisode ?: return null
         val curId = cur.id ?: ""
         val curDate = cur.broadcastAt?.take(10) ?: ""
-        val curUrl = cur.audioUrl ?: ""
+        val list = buildAdjacentOrderedList(cur)
+        val curIdx = adjacentIndexOf(list, cur)
+        if (curIdx < 0) {
+            // 兜底：同日期按 ID 序号取当前节目之后的第一条
+            val curIdxNum = extractEpisodeIndex(cur)
+            if (curDate.isNotBlank() && curIdxNum != Int.MAX_VALUE) {
+                return list.firstOrNull {
+                    it.broadcastAt?.take(10) == curDate && extractEpisodeIndex(it) > curIdxNum
+                }
+            }
+            writeNotifDetailLog("delayPlay: 当前节目不在本地节目单中，无法定位时间上紧邻的下一档")
+            return null
+        }
+        for (i in (curIdx + 1) until list.size) {
+            val ep = list[i]
+            if (ep.id == curId) continue
+            return ep
+        }
+        return null
+    }
 
+    /**
+     * v3.2.101: 取"当前播放位置之后最近的 喜欢→不喜欢 切换点"（延播测试用）。
+     * 判定与预缓存延播目标一致：前一档非不喜欢、当档不喜欢且非当天首档、满足延播候选条件。
+     */
+    private fun findNextDelaySwitchTarget(cur: Episode): Episode? {
+        val settings = AppSettings.getInstance(this)
+        val list = buildAdjacentOrderedList(cur)
+        val curIdx = adjacentIndexOf(list, cur)
+        if (curIdx < 0) {
+            writeDelayTestLog("TARGET: 当前节目 ${cur.title}(${cur.id}) 不在本地排序节目单中，无法定位切换点")
+            return null
+        }
+        val dayFirstIndex = HashMap<String, Int>()
+        for (i in list.indices) {
+            val d = list[i].broadcastAt?.take(10) ?: ""
+            if (d.isNotBlank() && !dayFirstIndex.containsKey(d)) dayFirstIndex[d] = i
+        }
+        for (i in (curIdx + 1) until list.size) {
+            val ep = list[i]
+            val disliked = settings.isDisliked(ep.id) || settings.isDislikedByTitle(ep.stationId, ep.title)
+            if (!disliked) continue
+            if (!isDelayPlayCandidate(ep, settings)) continue
+            val day = ep.broadcastAt?.take(10) ?: ""
+            if (day.isNotBlank() && dayFirstIndex[day] == i) continue
+            val prev = if (i > 0) list[i - 1] else null
+            val prevDisliked = prev != null &&
+                (settings.isDisliked(prev.id) || settings.isDislikedByTitle(prev.stationId, prev.title))
+            if (prevDisliked) continue
+            writeDelayTestLog("TARGET: 命中切换点 ${ep.title}(${ep.id})，前档=${prev?.title}(${prev?.id})")
+            return ep
+        }
+        return null
+    }
+
+    /** v3.2.101: 构建与播放计划一致的排序列表（日期 → 同名档位序号 → startTime）。 */
+    private fun buildAdjacentOrderedList(cur: Episode): List<Episode> {
+        val curDate = cur.broadcastAt?.take(10) ?: ""
         val pool = mutableListOf<Episode>()
         if (curDate.isNotBlank() && !cur.stationId.isNullOrBlank()) {
             try {
@@ -9810,7 +9909,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (prev == null || idxNum < prev) titleIndexMap[title] = idxNum
             }
         }
-        list = list.sortedWith(
+        return list.sortedWith(
             compareBy<Episode> { it.broadcastAt?.take(10) ?: "" }
                 .thenBy { ep ->
                     if (ep.id?.endsWith("-cross") == true) titleIndexMap[ep.title ?: ""] ?: Int.MAX_VALUE
@@ -9818,30 +9917,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 }
                 .thenBy { it.startTime }
         )
+    }
 
+    /** v3.2.101: 在排序列表中定位当前节目下标（兼容 -cross 与文件名匹配）。 */
+    private fun adjacentIndexOf(list: List<Episode>, cur: Episode): Int {
+        val curId = cur.id ?: ""
+        val curUrl = cur.audioUrl ?: ""
         val curFile = curUrl.substringAfterLast("/").substringBefore(".")
-        val curIdx = list.indexOfFirst { ep ->
+        return list.indexOfFirst { ep ->
             ep.id == curId || (curId.endsWith("-cross") && ep.id == curId.removeSuffix("-cross")) ||
                 (curUrl.isNotBlank() && ep.audioUrl == curUrl) ||
                 (curFile.isNotBlank() && ep.audioUrl.substringAfterLast("/").substringBefore(".") == curFile)
         }
-        if (curIdx < 0) {
-            // 兜底：同日期按 ID 序号取当前节目之后的第一条
-            val curIdxNum = extractEpisodeIndex(cur)
-            if (curDate.isNotBlank() && curIdxNum != Int.MAX_VALUE) {
-                return list.firstOrNull {
-                    it.broadcastAt?.take(10) == curDate && extractEpisodeIndex(it) > curIdxNum
-                }
-            }
-            writeNotifDetailLog("delayPlay: 当前节目不在本地节目单中，无法定位时间上紧邻的下一档")
-            return null
-        }
-        for (i in (curIdx + 1) until list.size) {
-            val ep = list[i]
-            if (ep.id == curId) continue
-            return ep
-        }
-        return null
     }
 
     /** v3.2.93: 节目是否满足"延播 5 分钟"条件（不喜欢、且非无需预处理）。 */
@@ -9904,8 +9991,300 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         return true
     }
 
+    // ================= v3.2.101: 延播 5 分钟测试入口（设置页「立即测试延播」） =================
+    // 流程：定位当前播放位置之后最近的 喜欢→不喜欢 切换点 → 没有缓存先按 A/D 方式下载 →
+    // 用主播放器从头播该档 5 分钟（不写播放进度、不改播放计划、不进播放历史）→
+    // 播满 5 分钟 / 失败 / 手动终止后回到测试前的节目与位置，并删除该档延播缓存。
+    private fun writeDelayTestLog(msg: String) = writeServiceLog("delay_test", msg)
+
+    private fun broadcastDelayTestStatus(stage: String, message: String) {
+        try {
+            val i = Intent(BROADCAST_DELAY_TEST_STATUS).apply {
+                putExtra(EXTRA_DELAY_TEST_STAGE, stage)
+                putExtra(EXTRA_DELAY_TEST_MESSAGE, message)
+            }
+            LocalBroadcastManager.getInstance(this).sendBroadcast(i)
+        } catch (_: Exception) {}
+    }
+
+    /** v3.2.101: A 方案可用性结论，日志里直接可读。 */
+    private fun delayTestAVerdict(playbackOk: Boolean): String {
+        return when {
+            delayTestPartialOk && playbackOk -> "A方案=可用（部分缓存已生成且连续播放正常）"
+            delayTestPartialOk -> "A方案=不可用（部分缓存已生成但播放失败/异常）"
+            delayTestPartialFailed -> "A方案=不可用（部分下载失败，本次已回退整档）"
+            else -> "A方案=未测试（D 整档模式或复用已有缓存）"
+        }
+    }
+
+    private fun startDelayPlayTest() {
+        if (delayTestActive) {
+            writeDelayTestLog("START-IGNORED: 已有延播测试在进行中")
+            broadcastDelayTestStatus("playing", "延播测试已在进行中，可再次点击按钮停止")
+            return
+        }
+        if (delayPlayActive) {
+            writeDelayTestLog("START-REFUSED: 正式延播进行中，暂不启动测试")
+            broadcastDelayTestStatus("error", "正式延播进行中，请等本轮延播结束后再测试")
+            return
+        }
+        val settings = AppSettings.getInstance(this)
+        val before = currentEpisode
+        if (before == null) {
+            writeDelayTestLog("START-REFUSED: 当前没有播放中的节目")
+            broadcastDelayTestStatus("error", "当前没有播放中的节目，请先播放一个节目再测试")
+            return
+        }
+        delayTestActive = true
+        delayTestBeforeEpisode = before
+        delayTestBeforePosition = getCurrentPosition().coerceAtLeast(0L)
+        delayTestBeforeWasPlaying = isPlaying()
+        delayTestStartAtMs = System.currentTimeMillis()
+        delayTestPartialOk = false
+        delayTestPartialFailed = false
+        delayTestLastPosMs = -1L
+        delayTestLastPosChangeAt = System.currentTimeMillis()
+        delayTestLastLoggedSec = -1
+        delayTestFile = null
+        delayTestTargetId = null
+        delayTestTargetTitle = null
+        val mode = settings.delayPlayDownloadMode
+        writeDelayTestLog("START: 方式=${if (mode == "partial") "A 部分下载" else "D 整档下载"}, " +
+                "测试前节目=${before.title}(${before.id}), 测试前位置=${delayTestBeforePosition / 1000}s, 测试前是否播放中=$delayTestBeforeWasPlaying")
+        broadcastDelayTestStatus("preparing", "正在定位当前节目之后的「喜欢→不喜欢」切换点…")
+        serviceScope.launch(Dispatchers.IO) {
+            val target: Episode? = try {
+                findNextDelaySwitchTarget(before)
+            } catch (e: Exception) {
+                writeDelayTestLog("TARGET: 定位切换点异常 ${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (target == null) {
+                delayTestActive = false
+                writeDelayTestLog("START-REFUSED: 当前节目 ${before.title}(${before.id}) 之后没有 喜欢→不喜欢 切换点")
+                Handler(Looper.getMainLooper()).post {
+                    broadcastDelayTestStatus("error", "当前节目之后没有「喜欢→不喜欢」切换点，无法测试延播")
+                }
+                return@launch
+            }
+            delayTestTargetId = target.id
+            delayTestTargetTitle = target.title
+            writeDelayTestLog("TARGET-SELECTED: ${target.title}(${target.id}), URL=${target.audioUrl}, " +
+                    "缓存文件=${extractCacheFileName(target.audioUrl)}")
+            try {
+                val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this@RadioPlaybackService)
+                if (!dir.exists()) dir.mkdirs()
+                val fileName = extractCacheFileName(target.audioUrl)
+                val f = File(dir, fileName)
+                var reused = false
+                if (f.exists() && f.length() > 1024) {
+                    reused = true
+                    writeDelayTestLog("CACHE: 复用已有缓存 file=$fileName, size=${f.length()} 字节")
+                } else {
+                    broadcastDelayTestStatus("downloading", "测试目标：${target.title}\n正在下载缓存（${if (mode == "partial") "A 部分下载" else "D 整档"}）…")
+                    var ok = false
+                    if (mode == "partial") {
+                        ok = downloadDelayPlayPartial(target.audioUrl, fileName, f)
+                        if (ok) {
+                            delayTestPartialOk = true
+                        } else {
+                            delayTestPartialFailed = true
+                            writeDelayTestLog("DOWNLOAD: A 部分下载失败，清理半成品后回退整档下载 file=$fileName（A 方案对该档不可用，继续用整档验证播放）")
+                            try { File(dir, "$fileName.tmp").delete() } catch (_: Exception) {}
+                            try { if (f.exists()) f.delete() } catch (_: Exception) {}
+                        }
+                    }
+                    if (!ok) ok = downloadFullForDelayTest(target.audioUrl, f)
+                    if (!ok) throw java.io.IOException("缓存下载失败（A/D 均未成功）")
+                }
+                val size = f.length()
+                writeDelayTestLog("CACHE READY: file=$fileName, size=$size 字节, 复用=$reused, " +
+                        "A下载=${if (reused) "未执行(已有缓存)" else if (delayTestPartialOk) "成功" else if (delayTestPartialFailed) "失败已回退整档" else "未使用(D 模式)"}")
+                Handler(Looper.getMainLooper()).post { beginDelayTestPlayback(target, f, size) }
+            } catch (e: Exception) {
+                writeDelayTestLog("FAIL: 缓存准备异常 ${e.javaClass.simpleName}: ${e.message}")
+                Handler(Looper.getMainLooper()).post {
+                    finishDelayPlayTest("缓存准备失败", "${e.javaClass.simpleName}: ${e.message}", true)
+                }
+            }
+        }
+    }
+
+    private fun beginDelayTestPlayback(target: Episode, file: File, size: Long) {
+        if (!delayTestActive) return
+        delayTestFile = file
+        delayPlayEpisodeId = target.id
+        delayPlayCacheFileName = file.name
+        markDelayPlayCacheFile(file.name)
+        val sizeMb = String.format(Locale.US, "%.1f", size / 1024.0 / 1024.0)
+        writeDelayTestLog("PLAY START: target=${target.title}(${target.id}), file=${file.name}, " +
+                "size=$size 字节(${sizeMb}MB), 从 0 开始播放, 上限 300s, 不写进度/不进历史/不改播放计划")
+        broadcastDelayTestStatus("playing", "正在测试：${target.title}\n文件 ${sizeMb}MB，播放 0s / 300s")
+        playEpisode(target, false, 0L, trustExplicitStartPos = true, delayPlay = true, skipHistory = true)
+        val checkStart = System.currentTimeMillis()
+        val startCheck = object : Runnable {
+            override fun run() {
+                if (!delayTestActive) return
+                if (currentEpisode?.id == delayTestTargetId) {
+                    delayTestLastPosChangeAt = System.currentTimeMillis()
+                    scheduleDelayTestTick()
+                } else if (System.currentTimeMillis() - checkStart > 5000) {
+                    writeDelayTestLog("FAIL: 延播测试节目切换未生效（当前=${currentEpisode?.title}(${currentEpisode?.id})）")
+                    finishDelayPlayTest("播放异常", "延播测试节目切换未生效", true)
+                } else {
+                    delayTestHandler.postDelayed(this, 300)
+                }
+            }
+        }
+        delayTestHandler.postDelayed(startCheck, 300)
+    }
+
+    private fun scheduleDelayTestTick() {
+        val tick = object : Runnable {
+            override fun run() {
+                if (!delayTestActive) return
+                delayTestHandler.postDelayed(this, 1000)
+                onDelayTestTick()
+            }
+        }
+        delayTestTickRunnable = tick
+        delayTestHandler.postDelayed(tick, 1000)
+    }
+
+    private fun onDelayTestTick() {
+        if (!delayTestActive) return
+        val now = System.currentTimeMillis()
+        if (currentEpisode?.id != delayTestTargetId) {
+            writeDelayTestLog("FAIL: 测试播放被切换走（当前=${currentEpisode?.title}(${currentEpisode?.id})）")
+            finishDelayPlayTest("播放被切换", "当前节目已变为 ${currentEpisode?.title}", true)
+            return
+        }
+        val rawPos = try { getCurrentPosition() } catch (_: Exception) { 0L }
+        val pos = rawPos.coerceAtLeast(0L)
+        val sec = (pos / 1000).toInt()
+        if (pos > delayTestLastPosMs + 500) {
+            delayTestLastPosMs = pos
+            delayTestLastPosChangeAt = now
+        }
+        val sinceChangeSec = (now - delayTestLastPosChangeAt) / 1000
+        val elapsedSec = ((now - delayTestStartAtMs) / 1000).toInt()
+        if (sec != delayTestLastLoggedSec && (sec % 10 == 0 || elapsedSec % 15 == 0)) {
+            delayTestLastLoggedSec = sec
+            writeDelayTestLog("PROGRESS: pos=${sec}s/300s, 实际耗时=${elapsedSec}s, file=${delayTestFile?.name}, size=${delayTestFile?.length() ?: 0} 字节")
+        }
+        val sizeMb = String.format(Locale.US, "%.1f", (delayTestFile?.length() ?: 0L) / 1024.0 / 1024.0)
+        broadcastDelayTestStatus("playing", "正在测试：${delayTestTargetTitle}\n播放 ${sec}s / 300s，文件 ${sizeMb}MB")
+        if (sec >= 300 || elapsedSec >= 300) {
+            writeDelayTestLog("END: 原因=正常满5分钟, pos=${sec}s, 实际耗时=${elapsedSec}s, " + delayTestAVerdict(true))
+            finishDelayPlayTest("正常满5分钟", "播放到 ${sec}s", false)
+            return
+        }
+        if (sinceChangeSec >= 20) {
+            writeDelayTestLog("FAIL: 播放停滞 ${sinceChangeSec}s（pos=${sec}s），部分缓存无法连续播放, " + delayTestAVerdict(false))
+            finishDelayPlayTest("播放停滞", "位置停在 ${sec}s 超过 ${sinceChangeSec}s", true)
+            return
+        }
+    }
+
+    private fun stopDelayPlayTest() {
+        if (!delayTestActive) {
+            writeDelayTestLog("STOP-IGNORED: 当前没有进行中的延播测试")
+            broadcastDelayTestStatus("done", "当前没有进行中的延播测试")
+            return
+        }
+        writeDelayTestLog("STOP: 用户手动终止延播测试")
+        finishDelayPlayTest("手动终止", "用户点击停止", false)
+    }
+
+    private fun finishDelayPlayTest(reason: String, detail: String, isError: Boolean) {
+        if (!delayTestActive) return
+        delayTestActive = false
+        delayTestTickRunnable?.let { delayTestHandler.removeCallbacks(it) }
+        delayTestTickRunnable = null
+        val posSec = (try { getCurrentPosition() } catch (_: Exception) { 0L } / 1000).toInt()
+        val verdict = delayTestAVerdict(reason == "正常满5分钟")
+        writeDelayTestLog("END: 原因=$reason, 详情=$detail, 播放到=${posSec}s, 目标=${delayTestTargetTitle}(${delayTestTargetId}), $verdict")
+        val before = delayTestBeforeEpisode
+        val beforePos = delayTestBeforePosition
+        val wasPlaying = delayTestBeforeWasPlaying
+        delayTestBeforeEpisode = null
+        // 先恢复到测试前的节目与位置（skipHistory 避免污染历史；delayPlay=false 恢复正常播放计划）
+        if (before != null && !before.id.isNullOrBlank()) {
+            writeDelayTestLog("RESTORE: 回到测试前节目=${before.title}(${before.id}), 位置=${beforePos / 1000}s, 原播放状态=$wasPlaying")
+            playEpisode(before, false, if (beforePos > 0) beforePos else 0L, trustExplicitStartPos = true, delayPlay = false, skipHistory = true)
+            if (!wasPlaying) pause()
+        } else {
+            writeDelayTestLog("RESTORE: 无测试前节目可恢复")
+        }
+        // 延播专用缓存按规则删除（测试完也删）
+        releaseDelayPlayCache()
+        val msg = if (isError) {
+            "测试失败：$reason\n$detail\n$verdict"
+        } else {
+            "测试结束：$reason（播放到 ${posSec}s）\n$verdict"
+        }
+        broadcastDelayTestStatus(if (isError) "error" else "done", msg)
+    }
+
+    /** v3.2.101: 测试用整档下载（D 模式或 A 失败回退）。 */
+    private fun downloadFullForDelayTest(url: String, targetFile: File): Boolean {
+        var conn: HttpURLConnection? = null
+        try {
+            val c = URL(url).openConnection() as HttpURLConnection
+            conn = c
+            c.connectTimeout = 30000
+            c.readTimeout = 180000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+            c.setRequestProperty("Referer", "https://www.hndt.com/")
+            c.connect()
+            if (c.responseCode != 200) {
+                writeDelayTestLog("DOWNLOAD: 整档下载失败 HTTP ${c.responseCode}")
+                return false
+            }
+            val total = c.contentLengthLong
+            var read = 0L
+            var lastPct = -1
+            c.inputStream.use { input ->
+                FileOutputStream(targetFile).use { out ->
+                    val buf = ByteArray(8192)
+                    var n = 0
+                    while (input.read(buf).also { n = it } != -1) {
+                        out.write(buf, 0, n)
+                        read += n
+                        if (total > 0) {
+                            val pct = (read * 100 / total).toInt()
+                            if (pct >= lastPct + 10) {
+                                lastPct = pct
+                                broadcastDelayTestStatus("downloading", "测试目标：${delayTestTargetTitle}\n整档下载中 ${pct}%")
+                            }
+                        }
+                    }
+                }
+            }
+            if (total > 0 && read < total * 0.99) {
+                writeDelayTestLog("DOWNLOAD: 整档下载不完整 read=$read/$total")
+                try { targetFile.delete() } catch (_: Exception) {}
+                return false
+            }
+            writeDelayTestLog("DOWNLOAD: 整档下载完成 size=${targetFile.length()} 字节")
+            return targetFile.exists() && targetFile.length() > 1024
+        } catch (e: Exception) {
+            writeDelayTestLog("DOWNLOAD: 整档下载异常 ${e.javaClass.simpleName}: ${e.message}")
+            try { targetFile.delete() } catch (_: Exception) {}
+            return false
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     private fun autoPlayNextEpisode(skipDelayPlay: Boolean = false) {
         writeNotifDetailLog("autoPlayNextEpisode: START, currentEpisode=${currentEpisode?.title}, skipDelayPlay=$skipDelayPlay")
+        // v3.2.101: 延播测试期间触发自动连播（部分缓存提前播完/出错），立即结束测试并恢复原节目
+        if (delayTestActive) {
+            writeDelayTestLog("AUTO-NEXT: 延播测试期间触发自动连播，判定播放提前结束, " + delayTestAVerdict(false))
+            finishDelayPlayTest("播放提前结束", "部分缓存播完/触发自动连播", true)
+            return
+        }
         if (currentEpisode == null) return
         try {
             val settings = AppSettings.getInstance(this)

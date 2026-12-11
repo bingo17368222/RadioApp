@@ -1,8 +1,10 @@
 package com.radio.app.fragments
 
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -19,12 +21,14 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
+import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.radio.app.R
 import com.radio.app.activities.DislikedEpisodesActivity
 import com.radio.app.activities.KeywordSettingsActivity
 import com.radio.app.activities.OfflineEngineActivity
 import com.radio.app.databinding.FragmentSettingsBinding
 import com.radio.app.models.AppSettings
+import com.radio.app.services.RadioPlaybackService
 import com.radio.app.utils.PreferenceManager
 import com.radio.app.utils.ThemeManager
 import java.io.File
@@ -44,6 +48,20 @@ class SettingsFragment : Fragment() {
     private val whisperModelDirs = mutableMapOf<String, String>()  // label → directory name
     private var audioTrack: android.media.AudioTrack? = null
     @Volatile private var pcmPlaybackActive = false
+
+    // v3.2.101: 延播 5 分钟测试入口状态（按钮/状态文本，接收服务端进度广播）
+    @Volatile private var delayTestRunning = false
+    private val delayTestStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent == null) return
+            val stage = intent.getStringExtra(RadioPlaybackService.EXTRA_DELAY_TEST_STAGE) ?: ""
+            val message = intent.getStringExtra(RadioPlaybackService.EXTRA_DELAY_TEST_MESSAGE) ?: ""
+            delayTestRunning = stage == "preparing" || stage == "downloading" || stage == "playing"
+            val b = _binding ?: return
+            if (message.isNotBlank()) b.tvDelayTestStatus.text = message
+            b.btnDelayTest.text = if (delayTestRunning) "停止延播测试" else "立即测试延播"
+        }
+    }
 
     // v3.2.80: 数据库导出/导入（SAF 文件选择器，无需存储权限）
     private val exportDbLauncher = registerForActivityResult(
@@ -68,6 +86,23 @@ class SettingsFragment : Fragment() {
         setupListeners()
         updateUI()
         return binding.root
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try {
+            LocalBroadcastManager.getInstance(requireContext()).registerReceiver(
+                delayTestStatusReceiver,
+                IntentFilter(RadioPlaybackService.BROADCAST_DELAY_TEST_STATUS)
+            )
+        } catch (_: Exception) {}
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try {
+            LocalBroadcastManager.getInstance(requireContext()).unregisterReceiver(delayTestStatusReceiver)
+        } catch (_: Exception) {}
     }
 
     override fun onDestroyView() {
@@ -213,6 +248,19 @@ class SettingsFragment : Fragment() {
             if (suppressListeners) return@setOnCheckedChangeListener
             settings.delayPlayDownloadMode = if (isChecked) "partial" else "full"
             save()
+        }
+        // v3.2.101: 「立即测试延播」——测试中再次点击即停止
+        binding.btnDelayTest.setOnClickListener {
+            val stopping = delayTestRunning
+            val action = if (stopping) RadioPlaybackService.ACTION_DELAY_TEST_STOP
+            else RadioPlaybackService.ACTION_DELAY_TEST
+            try {
+                val intent = Intent(requireContext(), RadioPlaybackService::class.java).apply { this.action = action }
+                requireContext().startService(intent)
+                binding.tvDelayTestStatus.text = if (stopping) "正在停止延播测试…" else "正在启动延播测试…"
+            } catch (e: Exception) {
+                binding.tvDelayTestStatus.text = "启动失败：${e.message}"
+            }
         }
         binding.switchAutoDownload.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
