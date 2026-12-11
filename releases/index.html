@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.98 安装</title>
+<title>RadioApp v3.2.99 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.98</div>
+  <div class="version">v3.2.99</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.98</h3>
+    <h3>更新内容 v3.2.99</h3>
     <ul>
-      <li>新增「延播缓存只下载前 5 分钟」设置，默认开启：Range 取开头 5 分钟数据加末尾 moov 拼接，约 8 MB，省流量</li>
-      <li>关闭该设置则整档下载，适合网络不稳定或服务器不支持 Range 的情况</li>
-      <li>部分下载失败会清理半成品并自动回退整档下载，不再改成在线流播放；回退原因写入 DELAY-PLAY 日志</li>
+      <li>延播专用缓存改为沿播放顺序链式提前准备：每轮预缓存为最近一个未准备的不喜欢节目下载，完成后自动轮到下一档</li>
+      <li>部分下载（只下前 5 分钟）不占用普通预缓存名额，单独统计并在日志中分开记录，普通预缓存名额逻辑不变</li>
+      <li>整档下载（关闭「只下载前 5 分钟」或部分下载失败回退）仍按普通缓存计入名额，避免无限下载整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.98.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.99.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

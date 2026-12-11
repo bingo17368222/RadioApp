@@ -1722,23 +1722,46 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
     }
 
+    // v3.2.99: 延播专用缓存的下载方式（NONE=本轮不是延播目标）
+    private enum class DelayCacheKind { NONE, PARTIAL, FULL }
+
+    // v3.2.99: 预缓存目标结果。delayKind 非 NONE 表示本轮目标是延播专用缓存，
+    // PARTIAL=A 只下前 5 分钟（不计普通名额），FULL=D 整档（按普通名额放行）。
+    private data class PreCacheTargetResult(
+        val episode: Episode?,
+        val futureCachedCount: Int,
+        val delayKind: DelayCacheKind = DelayCacheKind.NONE
+    )
+
     private fun findPreCacheTarget(
         preCacheList: List<Episode>,
         currentIdx: Int,
         targetCount: Int,
         cachedNames: Set<String>
-    ): Pair<Episode?, Int> {
+    ): PreCacheTargetResult {
         val settings = AppSettings.getInstance(this)
-        // v3.2.96: 延播 5 分钟专用缓存只准备"当前播放位置紧邻的下一档不喜欢节目"，
-        // 不再扫描全天 dislikes；这一档播完或被越过后，下一轮预缓存按新的当前节目计算后面那一档。
+        // v3.2.99: 延播专用缓存沿播放顺序链式推进——每轮只准备"最近一个尚未准备好的不喜欢节目"，
+        // 这一档缓存完成并打标后，下一轮预缓存自然轮到再后面的那一档 dislike，逐档向前推进。
+        // 判定落在预缓存流程内（不是在播放时才下载）。
         val delayPlayEnabled = settings.delayPlayNext5Min && !delayPlayActive
-        var delayPlayTarget: Episode? = null
-        var delayPlayTargetFile: String? = null
+        val delayPartialMode = settings.delayPlayDownloadMode != "full"
+        var delayTarget: Episode? = null
+        var delayTargetFile: String? = null
+        var delayScanCount = 0
+        var delayAlreadyCached = 0
+        var delayFailedSkipped = 0
         if (delayPlayEnabled) {
-            val adjacent = findNextAdjacentEpisode()
-            if (adjacent != null && isDelayPlayCandidate(adjacent, settings)) {
-                delayPlayTarget = adjacent
-                delayPlayTargetFile = extractCacheFileName(adjacent.audioUrl)
+            for (i in (currentIdx + 1) until preCacheList.size) {
+                val ep = preCacheList[i]
+                if (!isDelayPlayCandidate(ep, settings)) continue
+                delayScanCount++
+                val f = extractCacheFileName(ep.audioUrl)
+                if (f.isBlank()) continue
+                if (isPreCacheFailedNow(f)) { delayFailedSkipped++; continue }
+                if (f in cachedNames) { delayAlreadyCached++; continue }
+                delayTarget = ep
+                delayTargetFile = f
+                break
             }
         }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
@@ -1806,7 +1829,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             if (neededCount >= targetCount) break
         }
         writePreCacheLog("findPreCacheTarget: neededCount=$neededCount, futureCachedCount=$futureCachedCount, targetCount=$targetCount, skipped(disliked=$skipDisliked, noPreprocess=$skipNoPreprocess, invalidUrl=$skipInvalidUrl, failed=$skipFailed)")
-        // v3.2.96: 延播专用缓存只针对紧邻下一档，六类路径留痕
+        // v3.2.99: 延播专用缓存决策。A 部分下载不占普通名额（单独统计、日志分开记）；
+        // D 整档下载（以及 A 失败回退整档产生的那一档）仍按普通缓存计入名额，
+        // 用"窗口内已缓存 + 现存整档延播缓存 < targetCount"限制，避免免名额导致无限下整档。
+        val fullDelayCached = if (delayPlayEnabled) fullDelayCachedFileCount() else 0
         if (!delayPlayEnabled) {
             if (!settings.delayPlayNext5Min) {
                 writePreCacheLog("DELAY-PLAY: 开关关闭，跳过延播专用缓存预下载")
@@ -1814,29 +1840,23 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 writePreCacheLog("DELAY-PLAY: 延播进行中，跳过预下载")
             }
         } else {
-            val delayTargetChosen = delayPlayTarget
-            if (delayTargetChosen == null) {
-                writePreCacheLog("DELAY-PLAY: 紧邻下一档不是延播目标或无法定位，跳过")
+            writePreCacheLog("DELAY-PLAY: 巡逻 disliked=$delayScanCount, 已有缓存=$delayAlreadyCached, 黑名单跳过=$delayFailedSkipped, " +
+                    "普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
+            val dt = delayTarget
+            val df = delayTargetFile ?: ""
+            if (dt == null || df.isBlank()) {
+                writePreCacheLog("DELAY-PLAY: 后续 disliked 均已有缓存或不可用，本轮无需准备")
+            } else if (delayPartialMode) {
+                writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, 只下前5分钟, 播完即删")
+                return PreCacheTargetResult(dt, futureCachedCount, DelayCacheKind.PARTIAL)
+            } else if (futureCachedCount + fullDelayCached < targetCount) {
+                writePreCacheLog("DELAY-PLAY: 方式=D 整档下载(延播缓存计入普通名额 ${futureCachedCount + fullDelayCached + 1}/$targetCount), ep=${dt.id}, file=$df")
+                return PreCacheTargetResult(dt, futureCachedCount, DelayCacheKind.FULL)
             } else {
-                val delayFname = delayPlayTargetFile ?: ""
-                when {
-                    delayFname.isBlank() ->
-                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id} 无法解析缓存文件名，跳过")
-                    isPreCacheFailedNow(delayFname) ->
-                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 在下载失败黑名单中，跳过")
-                    delayFname in cachedNames && isDelayPlayCacheFile(delayFname) ->
-                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 已缓存且已打延播标记，无需下载")
-                    delayFname in cachedNames ->
-                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 已缓存但未打延播标记，无需下载")
-                    else -> {
-                        markDelayPlayCacheFile(delayFname)
-                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 未缓存，准备下载并打标（只准备紧邻一档）")
-                        return delayTargetChosen to futureCachedCount
-                    }
-                }
+                writePreCacheLog("DELAY-PLAY: 方式=D 整档下载但名额已满(futureCachedCount=$futureCachedCount + 整档延播=$fullDelayCached >= targetCount=$targetCount)，本轮跳过延播预下载")
             }
         }
-        return nextToDownload to futureCachedCount
+        return PreCacheTargetResult(nextToDownload, futureCachedCount)
     }
 
     // v3.2.29-fix: 播放时 ANR 修复。triggerPreCache 内含同步网络请求
@@ -2033,20 +2053,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.0.5-fix: 按顺序填充当前节目之后前 targetCount 个有效节目中的空缺，
         // 避免因为更后面已有足够缓存而过早停止，导致中间的节目（如周四/周五）被跳过。
         var targetResult = findPreCacheTarget(preCacheList, currentIdx, targetCount, cachedNames)
-        var nextToDownload = targetResult.first
-        var futureCachedCount = targetResult.second
+        var nextToDownload = targetResult.episode
+        var futureCachedCount = targetResult.futureCachedCount
 
         writeServiceLog("notification", "triggerPreCache: START isPrecaching=$isPrecaching targetCount=$targetCount, futureCachedCount=$futureCachedCount, nextToDownload=${nextToDownload?.id}")
         Log.d(TAG, "Pre-cache: futureCached=$futureCachedCount, target=$targetCount")
 
-        // v3.2.93: 延播专用缓存目标是预缓存目标的一部分，但不受普通预缓存名额限制——
-        // 即使普通名额已满，也要把它提前下载完并保留 delay_play_cache 标记。
-        val delayPlayChosen = nextToDownload != null &&
-            isDelayPlayCacheFile(extractCacheFileName(nextToDownload!!.audioUrl))
-        if (delayPlayChosen) {
-            val delayMode = settings.delayPlayDownloadMode
-            writePreCacheLog("DELAY-PLAY: 方式=${if (delayMode == "partial") "A 部分下载" else "D 整档下载"}, ep=${nextToDownload!!.id}, file=${extractCacheFileName(nextToDownload!!.audioUrl)}")
-            downloadPreCacheEpisode(nextToDownload!!, delayPlayPartial = delayMode == "partial")
+        // v3.2.99: 延播专用缓存目标由 findPreCacheTarget 直接给出方式（A 部分下载 / D 整档下载），
+        // A 不受普通名额限制、D 已按名额放行。本轮只下载这一档，完成后链式推进下一档 disliked。
+        if (nextToDownload != null && targetResult.delayKind != DelayCacheKind.NONE) {
+            writePreCacheLog("DELAY-PLAY: 开始下载 ep=${nextToDownload!!.id}, file=${extractCacheFileName(nextToDownload!!.audioUrl)}, 方式=${if (targetResult.delayKind == DelayCacheKind.PARTIAL) "A 部分下载(不计名额)" else "D 整档(计入名额)"}")
+            downloadPreCacheEpisode(nextToDownload!!, targetResult.delayKind)
             return
         }
 
@@ -2079,9 +2096,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 // Re-find current index and next target within the first targetCount valid slots
                 currentIdx = preCacheList.indexOfFirst { it.id == currentEp.id || it.audioUrl == currentEp.audioUrl }
                 targetResult = findPreCacheTarget(preCacheList, currentIdx, targetCount, updatedCachedNames)
-                nextToDownload = targetResult.first
-                futureCachedCount = targetResult.second
+                nextToDownload = targetResult.episode
+                futureCachedCount = targetResult.futureCachedCount
                 fetchAttempts++
+                if (nextToDownload != null && targetResult.delayKind != DelayCacheKind.NONE) break
+            }
+            // v3.2.99: 扩展节目单后命中的延播专用缓存目标，同样立即下载并结束本轮
+            if (nextToDownload != null && targetResult.delayKind != DelayCacheKind.NONE) {
+                writePreCacheLog("DELAY-PLAY: 扩展节目单后开始下载 ep=${nextToDownload!!.id}, 方式=${if (targetResult.delayKind == DelayCacheKind.PARTIAL) "A 部分下载(不计名额)" else "D 整档(计入名额)"}")
+                downloadPreCacheEpisode(nextToDownload!!, targetResult.delayKind)
+                return
             }
             if (nextToDownload == null) {
                 if (futureCachedCount >= targetCount) {
@@ -3435,7 +3459,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
     }
 
-    private fun downloadPreCacheEpisode(episode: Episode, delayPlayPartial: Boolean = false) {
+    private fun downloadPreCacheEpisode(episode: Episode, delayKind: DelayCacheKind = DelayCacheKind.NONE) {
         val url = episode.audioUrl
         if (url == null || url.isBlank() || !url.startsWith("http")) {
             Log.w(TAG, "Pre-cache: invalid URL for ${episode.title}, skipping: $url")
@@ -3459,14 +3483,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         Log.d(TAG, "Pre-cache: downloading ${episode.title} from $url")
         serviceScope.launch {
             try {
-                // v3.2.98: 延播目标 A 部分下载；失败清理半成品后回退整档下载，不改成在线流
-                if (delayPlayPartial && AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial") {
+                // v3.2.99: 延播目标 A 部分下载（不计普通名额）；失败清理半成品后回退整档下载，不改成在线流
+                if (delayKind == DelayCacheKind.PARTIAL &&
+                    AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial") {
                     val partialOk = downloadDelayPlayPartial(url!!, fileName, targetFile)
                     if (partialOk) {
                         precacheCompletedCount++
                         failedPreCacheTargets.remove(fileName)
+                        // v3.2.99: 部分下载成功即打延播专用标记（播完即删），不写入整档延播缓存集合（不占名额）
+                        markDelayPlayCacheFile(fileName)
                         synchronized(precacheCompletedFileNames) { precacheCompletedFileNames.add(fileName) }
-                        writeServiceLog("notification", "downloadPreCacheEpisode: PARTIAL SUCCESS, file=$fileName, size=${targetFile.length()}")
+                        writeServiceLog("notification", "downloadPreCacheEpisode: PARTIAL SUCCESS (延播缓存, 不计普通名额), file=$fileName, size=${targetFile.length()}")
                         cleanupPrecacheAudioCache()
                         try {
                             getSharedPreferences("cache_episode_mapping", MODE_PRIVATE).edit()
@@ -3479,7 +3506,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     // A 失败：删除 .tmp 与半成品，回退到下方原有整档下载
                     try { File(targetFile.parentFile, "$fileName.tmp").delete() } catch (_: Exception) {}
                     try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败，清理半成品后回退整档下载 file=$fileName")
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败，清理半成品后回退整档下载 file=$fileName（该档按普通缓存计入名额）")
                 }
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 30000
@@ -3525,6 +3552,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     precacheCompletedFileNames.add(fileName)
                 }
                 writeServiceLog("notification", "downloadPreCacheEpisode: SUCCESS, file=$fileName, count=$precacheCompletedCount")
+                // v3.2.99: 延播目标整档下载完成（D 整档，或 A 部分下载失败回退的整档）——
+                // 打延播专用标记并记入整档延播缓存集合，该档按普通缓存计入名额。
+                if (delayKind != DelayCacheKind.NONE) {
+                    markDelayPlayCacheFile(fileName)
+                    markDelayPlayFullCacheFile(fileName)
+                    writePreCacheLog("DELAY-PLAY: 整档延播缓存完成 file=$fileName, 已计入普通名额(现存整档延播=${fullDelayCachedFileCount()})")
+                }
                 // v2.4.175: 每次成功下载后按总容量清理，避免预缓存无限增长。
                 cleanupPrecacheAudioCache()
                 // Save cache file -> episode mapping for dislike filtering
@@ -9643,6 +9677,45 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) { false }
     }
 
+    // v3.2.99: 整档延播缓存集合（key=full_files）。记录 D 整档下载与 A 失败回退整档成功的文件，
+    // 用于把这些大文件按普通预缓存名额统计，避免"延播免名额"导致整档无限下载。
+    private fun markDelayPlayFullCacheFile(fileName: String?) {
+        if (fileName.isNullOrBlank()) return
+        try {
+            val prefs = delayPlayCachePrefs()
+            val files = prefs.getStringSet("full_files", emptySet())?.toMutableSet() ?: mutableSetOf()
+            if (files.add(fileName)) prefs.edit().putStringSet("full_files", files).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun unmarkDelayPlayFullCacheFile(fileName: String?) {
+        if (fileName.isNullOrBlank()) return
+        try {
+            val prefs = delayPlayCachePrefs()
+            val files = prefs.getStringSet("full_files", emptySet())?.toMutableSet() ?: mutableSetOf()
+            if (files.remove(fileName)) prefs.edit().putStringSet("full_files", files).apply()
+        } catch (_: Exception) {}
+    }
+
+    /** v3.2.99: 现存整档延播缓存数量（顺带清理已删除文件的标记），按普通预缓存名额统计。 */
+    private fun fullDelayCachedFileCount(): Int {
+        return try {
+            val prefs = delayPlayCachePrefs()
+            val files = prefs.getStringSet("full_files", emptySet())?.toMutableSet() ?: return 0
+            val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this)
+            var changed = false
+            val it = files.iterator()
+            while (it.hasNext()) {
+                if (!java.io.File(dir, it.next()).exists()) {
+                    it.remove()
+                    changed = true
+                }
+            }
+            if (changed) prefs.edit().putStringSet("full_files", files).apply()
+            files.size
+        } catch (_: Exception) { 0 }
+    }
+
     /** v3.2.93: 删除延播专用缓存文件（5 分钟播完调用）。 */
     private fun releaseDelayPlayCache() {
         val fname = delayPlayCacheFileName ?: return
@@ -9655,6 +9728,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             writeServiceLog("notification", "delayPlay: 删除延播缓存失败 ${e.message}")
         }
         unmarkDelayPlayCacheFile(fname)
+        // v3.2.99: 同时清除整档延播缓存标记，播放完即释放该档占用的名额
+        unmarkDelayPlayFullCacheFile(fname)
         delayPlayCacheFileName = null
     }
 
