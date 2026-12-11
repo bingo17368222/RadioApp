@@ -1740,28 +1740,55 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         cachedNames: Set<String>
     ): PreCacheTargetResult {
         val settings = AppSettings.getInstance(this)
-        // v3.2.99: 延播专用缓存沿播放顺序链式推进——每轮只准备"最近一个尚未准备好的不喜欢节目"，
-        // 这一档缓存完成并打标后，下一轮预缓存自然轮到再后面的那一档 dislike，逐档向前推进。
+        // v3.2.100: 延播专用缓存候选口径再收窄——只准备"播放顺序上 喜欢→不喜欢 切换点"上的那一档 disliked，
+        // 即某档喜欢节目之后紧接的第一个不喜欢节目（典型：早间节目之后那一档、晚间节目之后那一档）。
+        // 连续多个 disliked 只有第一个算切换点，后面即使 disliked 也不准备；
+        // 当天首档 disliked（前面没有节目）不备。每轮准备一个切换点，完成后链式推进到下一个切换点。
         // 判定落在预缓存流程内（不是在播放时才下载）。
         val delayPlayEnabled = settings.delayPlayNext5Min && !delayPlayActive
         val delayPartialMode = settings.delayPlayDownloadMode != "full"
         var delayTarget: Episode? = null
         var delayTargetFile: String? = null
-        var delayScanCount = 0
+        var delayScanDisliked = 0
+        var delaySwitchCount = 0
+        var delayFirstOfDaySkipped = 0
         var delayAlreadyCached = 0
         var delayFailedSkipped = 0
+        val delaySwitchDesc = mutableListOf<String>()
         if (delayPlayEnabled) {
+            // 每个日期在列表中的首档位置，用于判断"当天首档 disliked 不备"
+            val dayFirstIndex = HashMap<String, Int>()
+            for (i in 0 until preCacheList.size) {
+                val d = preCacheList[i].broadcastAt?.take(10) ?: ""
+                if (d.isNotBlank() && !dayFirstIndex.containsKey(d)) dayFirstIndex[d] = i
+            }
             for (i in (currentIdx + 1) until preCacheList.size) {
                 val ep = preCacheList[i]
+                val disliked = settings.isDisliked(ep.id) || settings.isDislikedByTitle(ep.stationId, ep.title)
+                if (!disliked) continue
+                delayScanDisliked++
                 if (!isDelayPlayCandidate(ep, settings)) continue
-                delayScanCount++
+                val day = ep.broadcastAt?.take(10) ?: ""
+                if (day.isNotBlank() && dayFirstIndex[day] == i) {
+                    delayFirstOfDaySkipped++
+                    continue
+                }
+                val prev = if (i > 0) preCacheList[i - 1] else null
+                val prevDisliked = prev != null &&
+                    (settings.isDisliked(prev.id) || settings.isDislikedByTitle(prev.stationId, prev.title))
+                // 连续 disliked 的后一个不是切换点，不准备
+                if (prevDisliked) continue
+                delaySwitchCount++
+                if (delaySwitchDesc.size < 12) {
+                    delaySwitchDesc.add("${ep.title}(${ep.id})←前档${prev?.title ?: "无"}(${prev?.id ?: "-"})")
+                }
+                if (delayTarget != null) continue
                 val f = extractCacheFileName(ep.audioUrl)
                 if (f.isBlank()) continue
                 if (isPreCacheFailedNow(f)) { delayFailedSkipped++; continue }
                 if (f in cachedNames) { delayAlreadyCached++; continue }
                 delayTarget = ep
                 delayTargetFile = f
-                break
             }
         }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
@@ -1840,12 +1867,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 writePreCacheLog("DELAY-PLAY: 延播进行中，跳过预下载")
             }
         } else {
-            writePreCacheLog("DELAY-PLAY: 巡逻 disliked=$delayScanCount, 已有缓存=$delayAlreadyCached, 黑名单跳过=$delayFailedSkipped, " +
-                    "普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
+            writePreCacheLog("DELAY-PLAY: 巡逻 disliked=$delayScanDisliked, 喜欢→不喜欢切换点=$delaySwitchCount, " +
+                    "当天首档跳过=$delayFirstOfDaySkipped, 切换点已缓存=$delayAlreadyCached, 切换点黑名单跳过=$delayFailedSkipped")
+            if (delaySwitchCount > 0) {
+                writePreCacheLog("DELAY-PLAY: 切换点明细(列出${delaySwitchDesc.size}个/共${delaySwitchCount}个): ${delaySwitchDesc.joinToString(" | ")}")
+            } else {
+                writePreCacheLog("DELAY-PLAY: 本轮未识别到 喜欢→不喜欢 切换点（没有 liked→disliked 的相邻档）")
+            }
+            writePreCacheLog("DELAY-PLAY: 名额口径——普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
             val dt = delayTarget
             val df = delayTargetFile ?: ""
             if (dt == null || df.isBlank()) {
-                writePreCacheLog("DELAY-PLAY: 后续 disliked 均已有缓存或不可用，本轮无需准备")
+                writePreCacheLog("DELAY-PLAY: 切换点均已缓存或不可用，本轮无需准备延播缓存")
             } else if (delayPartialMode) {
                 writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, 只下前5分钟, 播完即删")
                 return PreCacheTargetResult(dt, futureCachedCount, DelayCacheKind.PARTIAL)

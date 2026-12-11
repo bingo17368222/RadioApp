@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.99 安装</title>
+<title>RadioApp v3.2.100 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.99</div>
+  <div class="version">v3.2.100</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.99</h3>
+    <h3>更新内容 v3.2.100</h3>
     <ul>
-      <li>延播专用缓存改为沿播放顺序链式提前准备：每轮预缓存为最近一个未准备的不喜欢节目下载，完成后自动轮到下一档</li>
-      <li>部分下载（只下前 5 分钟）不占用普通预缓存名额，单独统计并在日志中分开记录，普通预缓存名额逻辑不变</li>
-      <li>整档下载（关闭「只下载前 5 分钟」或部分下载失败回退）仍按普通缓存计入名额，避免无限下载整档</li>
+      <li>延播专用缓存只准备「喜欢节目之后紧接的那一档不喜欢节目」（喜欢→不喜欢 切换点），连续多个不喜欢只备第一个</li>
+      <li>当天首档不喜欢节目（前面没有节目）不再提前准备延播缓存</li>
+      <li>部分下载仍不占普通预缓存名额；整档下载与部分下载失败回退整档仍计入名额；日志新增本轮切换点数量与明细</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.99.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.100.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
