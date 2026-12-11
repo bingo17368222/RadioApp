@@ -1728,16 +1728,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         cachedNames: Set<String>
     ): Pair<Episode?, Int> {
         val settings = AppSettings.getInstance(this)
-        // v3.2.93/3.2.95: 延播 5 分钟专用缓存——链上所有不喜欢节目都提前准备，
-        // 仍按预缓存既有扫描顺序与名额窗口推进；下载后打 delay_play_cache 标记，5 分钟播完即删。
+        // v3.2.96: 延播 5 分钟专用缓存只准备"当前播放位置紧邻的下一档不喜欢节目"，
+        // 不再扫描全天 dislikes；这一档播完或被越过后，下一轮预缓存按新的当前节目计算后面那一档。
+        val delayPlayEnabled = settings.delayPlayNext5Min && !delayPlayActive
         var delayPlayTarget: Episode? = null
         var delayPlayTargetFile: String? = null
-        val delayPlayEnabled = settings.delayPlayNext5Min && !delayPlayActive
-        var delayDislikeTotal = 0
-        var delayCachedMarked = 0
-        var delayCachedUnmarked = 0
-        var delayFailed = 0
-        var delaySkippedNoPreprocess = 0
+        if (delayPlayEnabled) {
+            val adjacent = findNextAdjacentEpisode()
+            if (adjacent != null && isDelayPlayCandidate(adjacent, settings)) {
+                delayPlayTarget = adjacent
+                delayPlayTargetFile = extractCacheFileName(adjacent.audioUrl)
+            }
+        }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
         val recentDateRange = getRecentDateRange()
         var futureCachedCount = 0
@@ -1776,26 +1778,6 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val isDisliked = settings.isDisliked(ep.id) || settings.isDislikedByTitle(ep.stationId, ep.title)
             val isNoPreprocess = settings.isNoPreprocess(ep.id ?: "")
             if (isDisliked) {
-                // v3.2.95: 链上的不喜欢节目也作为延播专用缓存候选（仍不参与普通预缓存名额统计）。
-                // 只在名额窗口内收集，保证"按预缓存既有顺序和名额规则往下走"。
-                if (delayPlayEnabled && neededCount < targetCount) {
-                    if (isNoPreprocess) {
-                        delaySkippedNoPreprocess++
-                    } else if (ep.audioUrl.isBlank() || !ep.audioUrl.startsWith("http") || fileName.isBlank()) {
-                        // URL/文件名无效，不计入候选项
-                    } else if (isPreCacheFailedNow(fileName)) {
-                        delayFailed++
-                    } else if (fileName in cachedNames) {
-                        delayDislikeTotal++
-                        if (isDelayPlayCacheFile(fileName)) delayCachedMarked++ else delayCachedUnmarked++
-                    } else {
-                        delayDislikeTotal++
-                        if (delayPlayTarget == null) {
-                            delayPlayTarget = ep
-                            delayPlayTargetFile = fileName
-                        }
-                    }
-                }
                 skipDisliked++
                 continue
             }
@@ -1823,28 +1805,34 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             if (neededCount >= targetCount) break
         }
         writePreCacheLog("findPreCacheTarget: neededCount=$neededCount, futureCachedCount=$futureCachedCount, targetCount=$targetCount, skipped(disliked=$skipDisliked, noPreprocess=$skipNoPreprocess, invalidUrl=$skipInvalidUrl, failed=$skipFailed)")
-        // v3.2.95: 延播专用缓存候选统计与决策留痕
+        // v3.2.96: 延播专用缓存只针对紧邻下一档，六类路径留痕
         if (!delayPlayEnabled) {
             if (!settings.delayPlayNext5Min) {
                 writePreCacheLog("DELAY-PLAY: 开关关闭，跳过延播专用缓存预下载")
             } else {
                 writePreCacheLog("DELAY-PLAY: 延播进行中，跳过预下载")
             }
-        } else if (delayDislikeTotal == 0 && delayFailed == 0) {
-            writePreCacheLog("DELAY-PLAY: 名额窗口内没有可准备的不喜欢节目，跳过（noPreprocess=$delaySkippedNoPreprocess）")
         } else {
             val delayTargetChosen = delayPlayTarget
-            val delayPending = if (delayTargetChosen != null) 1 else 0
-            writePreCacheLog("DELAY-PLAY: 链上不喜欢节目 total=$delayDislikeTotal, 已缓存已打标=$delayCachedMarked, 已缓存未打标=$delayCachedUnmarked, 失败拉黑=$delayFailed, 待下载=$delayPending, noPreprocess=$delaySkippedNoPreprocess")
-            if (delayTargetChosen != null) {
-                markDelayPlayCacheFile(delayPlayTargetFile)
-                writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayPlayTargetFile 未缓存，准备下载并打标（更靠后的目标由后续轮次继续）")
-                return delayTargetChosen to futureCachedCount
-            }
-            if (delayCachedUnmarked > 0) {
-                writePreCacheLog("DELAY-PLAY: 链上不喜欢节目均已缓存，其中 $delayCachedUnmarked 个未打延播标记，无需下载")
+            if (delayTargetChosen == null) {
+                writePreCacheLog("DELAY-PLAY: 紧邻下一档不是延播目标或无法定位，跳过")
             } else {
-                writePreCacheLog("DELAY-PLAY: 链上不喜欢节目均已缓存且已打延播标记，无需下载")
+                val delayFname = delayPlayTargetFile ?: ""
+                when {
+                    delayFname.isBlank() ->
+                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id} 无法解析缓存文件名，跳过")
+                    isPreCacheFailedNow(delayFname) ->
+                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 在下载失败黑名单中，跳过")
+                    delayFname in cachedNames && isDelayPlayCacheFile(delayFname) ->
+                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 已缓存且已打延播标记，无需下载")
+                    delayFname in cachedNames ->
+                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 已缓存但未打延播标记，无需下载")
+                    else -> {
+                        markDelayPlayCacheFile(delayFname)
+                        writePreCacheLog("DELAY-PLAY: 延播目标 ep=${delayTargetChosen.id}, file=$delayFname 未缓存，准备下载并打标（只准备紧邻一档）")
+                        return delayTargetChosen to futureCachedCount
+                    }
+                }
             }
         }
         return nextToDownload to futureCachedCount
