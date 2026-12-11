@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.93 安装</title>
+<title>RadioApp v3.2.95 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,18 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.93</div>
+  <div class="version">v3.2.95</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.93</h3>
+    <h3>更新内容 v3.2.95</h3>
     <ul>
-      <li>「延播 5 分钟」触发条件修正：节目播完后，取时间上紧邻的下一档节目；若它是「不喜欢」，自动接它的前 5 分钟（不再依赖播放计划队列头，修复几乎永不触发的问题）</li>
-      <li>延播节目不进入播放计划、也不推动播放计划；实际播放会进入播放历史</li>
-      <li>预缓存会提前下载延播节目并标记为延播专用缓存，5 分钟播完即删除</li>
-      <li>延播期间不写入该节目的播放进度，修复下次从 5:00 处续播的问题</li>
-      <li>延播期间只跳过自动的 PCM/字幕/分段处理；手动点「生成字幕」「AI 分段」可正常执行并有进度反馈</li>
+      <li>预缓存不再只准备紧邻一档：链上更靠后的「不喜欢」节目也会按既有扫描顺序与名额窗口逐个提前下载延播专用缓存</li>
+      <li>每日节目单入库不再过滤「不喜欢」节目（仍不自动播放、不自动预处理），延播判定不再依赖预缓存列表是否恰好保留</li>
+      <li>延播专用缓存决策日志继续保留，并补充链上候选总数、已缓存、已打标、失败拉黑、待下载的统计</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.93.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.95.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
