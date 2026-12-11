@@ -13,7 +13,7 @@ android {
         minSdk 26
         targetSdk 33
         versionCode 754
-        versionName "3.2.91"
+        versionName "3.2.92"
         ndkVersion "25.1.8937393"
 
         // Issue 5: NDK / CMake support for whisper.cpp JNI bridge (whisper_jni.c)

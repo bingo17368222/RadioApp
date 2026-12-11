@@ -204,6 +204,11 @@ class SettingsFragment : Fragment() {
             settings.continuousPlay = isChecked
             save()
         }
+        binding.switchDelayPlay5min.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            settings.delayPlayNext5Min = isChecked
+            save()
+        }
         binding.switchAutoDownload.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             settings.autoDownload = isChecked
@@ -857,6 +862,7 @@ class SettingsFragment : Fragment() {
     private fun updateUI() {
         binding.switchAutoSkip.isChecked = settings.autoSkipWater
         binding.switchContinuousPlay.isChecked = settings.continuousPlay
+        binding.switchDelayPlay5min.isChecked = settings.delayPlayNext5Min
         binding.switchAutoDownload.isChecked = settings.autoDownload
         binding.switchAutoCache.isChecked = settings.autoCache
         binding.switchAudioFocus.isChecked = settings.audioFocus

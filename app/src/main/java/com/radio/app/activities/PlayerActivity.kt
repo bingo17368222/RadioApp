@@ -4333,6 +4333,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startAiProcessing(taskType: String) {
+        // v3.2.92: 延播 5 分钟期间（接不喜欢节目的前 5 分钟）不参与字幕/分段等处理
+        if (playbackService?.isDelayPlayActive() == true) {
+            writeEpisodeLog("startAiProcessing: delay-play active, skip $taskType task for ${currentEpisode?.title}")
+            return
+        }
         if (taskType == "subtitle") subtitleProcessing = true
         else if (taskType == "segment") {
             segmentProcessing = true

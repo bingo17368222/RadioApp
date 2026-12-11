@@ -101,6 +101,10 @@ class AppSettings private constructor() {
     var preprocessingCount: Int = 1
     var audioFocus: Boolean = true
     var continuousPlay: Boolean = true
+
+    // v3.2.92: 延播 5 分钟——节目播完后，先把播放计划里下一个节目（不受不喜欢限制）
+    // 接过来播 5 分钟，到点后再按播放计划跳到下一个喜欢的节目。
+    var delayPlayNext5Min: Boolean = true
     var autoSkipWater: Boolean = true
     var autoDownload: Boolean = false
     var autoCache: Boolean = false
@@ -170,6 +174,7 @@ class AppSettings private constructor() {
         preprocessingCount = prefs.getInt("preprocessing_count", 1)
         audioFocus = prefs.getBoolean("audio_focus", true)
         continuousPlay = prefs.getBoolean("continuous_play", true)
+        delayPlayNext5Min = prefs.getBoolean("delay_play_next_5min", true)
         savePlaybackPosition = prefs.getBoolean("save_playback_position", true)
         rememberLastEpisode = prefs.getBoolean("remember_last_episode", true)
         wifiOnlyPreCache = prefs.getBoolean("wifi_only_precache", true)
@@ -337,6 +342,7 @@ class AppSettings private constructor() {
             putInt("preprocessing_count", preprocessingCount)
             putBoolean("audio_focus", audioFocus)
             putBoolean("continuous_play", continuousPlay)
+            putBoolean("delay_play_next_5min", delayPlayNext5Min)
             putBoolean("save_playback_position", savePlaybackPosition)
             putBoolean("remember_last_episode", rememberLastEpisode)
             putBoolean("wifi_only_precache", wifiOnlyPreCache)

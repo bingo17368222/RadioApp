@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.91 安装</title>
+<title>RadioApp v3.2.92 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.91</div>
+  <div class="version">v3.2.92</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.91</h3>
+    <h3>更新内容 v3.2.92</h3>
     <ul>
-      <li>修复三层分段时间不连续：抢救出来的讲话段、切出的歌曲段被错误标记为"模拟段"，界面读取时统一过滤导致这些段消失、留下时间空洞</li>
-      <li>源头修正三处标记误用（水段内抢救讲话、VAD锚点抢救、边界切歌）</li>
-      <li>硬校验新增 R5 规则：最终结果一律清除模拟标记，确保界面分段首尾相接无空洞</li>
+      <li>新增「延播 5 分钟」功能（设置页开关，默认开启）：节目播完后，若播放计划下一个是不喜欢的节目，先接它的前 5 分钟（不受不喜欢限制）</li>
+      <li>5 分钟到点后按播放计划跳到下一个喜欢的节目；连续两个喜欢的节目不受影响，走正常连播</li>
+      <li>延播的前 5 分钟不参与分段等处理</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.91.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.92.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
