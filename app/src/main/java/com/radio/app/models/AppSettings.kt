@@ -105,6 +105,8 @@ class AppSettings private constructor() {
     // v3.2.93: 延播 5 分钟——节目播完后取时间上紧邻的下一档节目，若它是"不喜欢"，
     // 自动接它的前 5 分钟；到点后按播放计划接下一个喜欢的节目。
     var delayPlayNext5Min: Boolean = true
+    // v3.2.97: 延播缓存下载方式 partial=A 部分下载（默认，省流量）, full=D 整档下载
+    var delayPlayDownloadMode: String = "partial"
     var autoSkipWater: Boolean = true
     var autoDownload: Boolean = false
     var autoCache: Boolean = false
@@ -175,6 +177,7 @@ class AppSettings private constructor() {
         audioFocus = prefs.getBoolean("audio_focus", true)
         continuousPlay = prefs.getBoolean("continuous_play", true)
         delayPlayNext5Min = prefs.getBoolean("delay_play_next_5min", true)
+        delayPlayDownloadMode = prefs.getString("delay_play_download_mode", "partial") ?: "partial"
         savePlaybackPosition = prefs.getBoolean("save_playback_position", true)
         rememberLastEpisode = prefs.getBoolean("remember_last_episode", true)
         wifiOnlyPreCache = prefs.getBoolean("wifi_only_precache", true)
@@ -343,6 +346,7 @@ class AppSettings private constructor() {
             putBoolean("audio_focus", audioFocus)
             putBoolean("continuous_play", continuousPlay)
             putBoolean("delay_play_next_5min", delayPlayNext5Min)
+            putString("delay_play_download_mode", delayPlayDownloadMode)
             putBoolean("save_playback_position", savePlaybackPosition)
             putBoolean("remember_last_episode", rememberLastEpisode)
             putBoolean("wifi_only_precache", wifiOnlyPreCache)

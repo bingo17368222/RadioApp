@@ -62,6 +62,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FileWriter
 import java.net.HttpURLConnection
@@ -2043,8 +2044,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val delayPlayChosen = nextToDownload != null &&
             isDelayPlayCacheFile(extractCacheFileName(nextToDownload!!.audioUrl))
         if (delayPlayChosen) {
-            writePreCacheLog("triggerPreCache: 下载延播专用缓存 ep=${nextToDownload!!.id}, file=${extractCacheFileName(nextToDownload!!.audioUrl)}")
-            downloadPreCacheEpisode(nextToDownload!!)
+            val delayMode = settings.delayPlayDownloadMode
+            writePreCacheLog("DELAY-PLAY: 方式=${if (delayMode == "partial") "A 部分下载" else "D 整档下载"}, ep=${nextToDownload!!.id}, file=${extractCacheFileName(nextToDownload!!.audioUrl)}")
+            downloadPreCacheEpisode(nextToDownload!!, delayPlayPartial = delayMode == "partial")
             return
         }
 
@@ -3204,7 +3206,236 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         writePreCacheLog("markPreCacheFailed: blacklisted file=$fileName, ep=${episode.id}, failedPreCacheTargets.size=${failedPreCacheTargets.size}")
     }
 
-    private fun downloadPreCacheEpisode(episode: Episode) {
+    // v3.2.97: 延播缓存 A 方案——Range 取头部前 5 分钟 + 末尾 moov，改写 mdat size 后拼接
+    private fun u32be(b: ByteArray, o: Int): Long =
+        ((b[o].toLong() and 0xFF) shl 24) or ((b[o + 1].toLong() and 0xFF) shl 16) or
+            ((b[o + 2].toLong() and 0xFF) shl 8) or (b[o + 3].toLong() and 0xFF)
+
+    private fun u64be(b: ByteArray, o: Int): Long {
+        var v = 0L
+        for (i in 0 until 8) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
+        return v
+    }
+
+    private fun boxType(b: ByteArray, o: Int): String = String(b, o + 4, 4, Charsets.ISO_8859_1)
+
+    private fun findChildBox(b: ByteArray, start: Int, end: Int, type: String): IntArray? {
+        var p = start
+        while (p + 8 <= end) {
+            val sz = u32be(b, p).toInt()
+            if (sz < 8 || p + sz > end) return null
+            if (boxType(b, p) == type) return intArrayOf(p + 8, p + sz)
+            p += sz
+        }
+        return null
+    }
+
+    private fun httpRangeGet(url: String, start: Long, end: Long): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = URL(url).openConnection() as HttpURLConnection
+            conn = c
+            c.connectTimeout = 30000
+            c.readTimeout = 120000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+            c.setRequestProperty("Referer", "https://www.hndt.com/")
+            c.setRequestProperty("Range", "bytes=$start-$end")
+            c.connect()
+            if (c.responseCode != 206) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：服务器未返回 206 code=${c.responseCode}，回退在线 URL")
+                null
+            } else {
+                val expect = end - start + 1
+                val data = c.inputStream.use { it.readBytes() }
+                if (data.size.toLong() != expect) {
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：Range 长度不符 ${data.size}/$expect，回退在线 URL")
+                    null
+                } else data
+            }
+        } catch (e: Exception) {
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退在线 URL")
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    /** 解析 moov，返回前 300 秒音频样本字节数（含 10% 余量）；解析失败返回 null。 */
+    private fun calcFirst300sBytes(moov: ByteArray): Long? {
+        val mvhd = findChildBox(moov, 8, moov.size, "mvhd") ?: return null
+        val p = mvhd[0]
+        val timescale: Long
+        val duration: Long
+        if (moov[p].toInt() == 0) {
+            timescale = u32be(moov, p + 12); duration = u32be(moov, p + 16)
+        } else {
+            timescale = u32be(moov, p + 20); duration = u64be(moov, p + 24)
+        }
+        if (timescale <= 0 || duration <= 0) return null
+        val trak = findChildBox(moov, 8, moov.size, "trak") ?: return null
+        val mdia = findChildBox(moov, trak[0], trak[1], "mdia") ?: return null
+        val hdlr = findChildBox(moov, mdia[0], mdia[1], "hdlr") ?: return null
+        if (String(moov, hdlr[0] + 8, 4, Charsets.ISO_8859_1) != "soun") return null
+        val minf = findChildBox(moov, mdia[0], mdia[1], "minf") ?: return null
+        val stbl = findChildBox(moov, minf[0], minf[1], "stbl") ?: return null
+        val stts = findChildBox(moov, stbl[0], stbl[1], "stts") ?: return null
+        val stsz = findChildBox(moov, stbl[0], stbl[1], "stsz") ?: return null
+        val sttsCount = u32be(moov, stts[0] + 4).toInt()
+        val sampleSize = u32be(moov, stsz[0] + 4).toInt()
+        val sampleCount = u32be(moov, stsz[0] + 8).toInt()
+        if (sampleCount <= 0) return null
+        val limit = 300L * timescale
+        var acc = 0L
+        var si = 0
+        var bytes = 0L
+        for (e in 0 until sttsCount) {
+            val cnt = u32be(moov, stts[0] + 8 + e * 8).toInt()
+            val delta = u32be(moov, stts[0] + 12 + e * 8)
+            var c = 0
+            while (c < cnt && acc < limit && si < sampleCount) {
+                bytes += if (sampleSize != 0) sampleSize.toLong() else u32be(moov, stsz[0] + 12 + si * 4)
+                si++
+                acc += delta
+                c++
+            }
+            if (acc >= limit) break
+        }
+        if (si == 0 || bytes <= 0) return null
+        return bytes * 11 / 10
+    }
+
+    private fun validatePartialMp4(file: File, moovSize: Long): Boolean {
+        if (!file.exists() || file.length() <= 1024) return false
+        val head = ByteArray(65536)
+        var n = 0
+        FileInputStream(file).use { ins ->
+            while (n < head.size) {
+                val r = ins.read(head, n, head.size - n)
+                if (r <= 0) break
+                n += r
+            }
+        }
+        var pos = 0
+        var mdatEnd = -1L
+        while (pos + 8 <= n) {
+            val sz = u32be(head, pos)
+            if (sz < 8) return false
+            if (boxType(head, pos) == "mdat") { mdatEnd = pos + sz; break }
+            pos += sz.toInt()
+        }
+        return mdatEnd > 0 && mdatEnd == file.length() - moovSize
+    }
+
+    private fun downloadDelayPlayPartial(url: String, fileName: String, targetFile: File): Boolean {
+        val tmp = File(targetFile.parentFile, "$fileName.tmp")
+        try {
+            val total: Long
+            val acceptRanges: String?
+            val headConn = URL(url).openConnection() as HttpURLConnection
+            headConn.connectTimeout = 30000
+            headConn.readTimeout = 120000
+            headConn.requestMethod = "HEAD"
+            headConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+            headConn.setRequestProperty("Referer", "https://www.hndt.com/")
+            headConn.connect()
+            try {
+                if (headConn.responseCode !in 200..299) {
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：HEAD HTTP ${headConn.responseCode}，回退在线 URL")
+                    return false
+                }
+                total = headConn.contentLengthLong
+                acceptRanges = headConn.getHeaderField("Accept-Ranges")
+            } finally {
+                headConn.disconnect()
+            }
+            if (total <= 0) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：无法获取总大小，回退在线 URL")
+                return false
+            }
+            if (acceptRanges != null && !acceptRanges.lowercase().contains("bytes")) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：Accept-Ranges=$acceptRanges，回退在线 URL")
+                return false
+            }
+            if (httpRangeGet(url, 0, 0) == null) return false
+
+            // 文件末尾 8MB 内定位 moov（要求 moov 结束于文件末尾）
+            val tailLen = minOf(total, 8L * 1024 * 1024)
+            val tailStart = total - tailLen
+            val tail = httpRangeGet(url, tailStart, total - 1) ?: return false
+            var moovAt = -1
+            var moovSize = 0L
+            var i = 0
+            while (i + 8 <= tail.size) {
+                if (tail[i + 4] == 0x6D.toByte() && tail[i + 5] == 0x6F.toByte() &&
+                    tail[i + 6] == 0x6F.toByte() && tail[i + 7] == 0x76.toByte()
+                ) {
+                    val sz = u32be(tail, i)
+                    if (sz >= 8 && tailStart + i + sz == total) { moovAt = i; moovSize = sz; break }
+                }
+                i++
+            }
+            if (moovAt < 0) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 不在文件末尾，回退在线 URL")
+                return false
+            }
+            val moov = tail.copyOfRange(moovAt, tail.size)
+            val headBytes = calcFirst300sBytes(moov) ?: run {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 解析失败，回退在线 URL")
+                return false
+            }
+
+            val probe = httpRangeGet(url, 0, minOf(total - 1, 65535L)) ?: return false
+            var p = 0
+            var mdatDataStart = -1L
+            var mdatHeader = 0
+            while (p + 8 <= probe.size) {
+                var sz = u32be(probe, p)
+                val type = boxType(probe, p)
+                val hdr = if (sz == 1L) { sz = u64be(probe, p + 8); 16 } else 8
+                if (type == "mdat") { mdatDataStart = p + hdr.toLong(); mdatHeader = hdr; break }
+                if (sz < 8) break
+                p += sz.toInt()
+            }
+            if (mdatDataStart < 0) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：未找到 mdat，回退在线 URL")
+                return false
+            }
+            val headEnd = mdatDataStart + headBytes - 1
+            if (headEnd >= total) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：头部区间越界，回退在线 URL")
+                return false
+            }
+            val headPart = httpRangeGet(url, 0, headEnd) ?: return false
+            val payload = headPart.size - mdatDataStart
+            val mdatOff = (mdatDataStart - mdatHeader).toInt()
+            if (mdatHeader == 8) {
+                val v = (payload + 8).toInt()
+                headPart[mdatOff] = (v ushr 24).toByte(); headPart[mdatOff + 1] = (v ushr 16).toByte()
+                headPart[mdatOff + 2] = (v ushr 8).toByte(); headPart[mdatOff + 3] = v.toByte()
+            } else {
+                var v = payload + 16L
+                for (k in 7 downTo 0) { headPart[mdatOff + k] = (v and 0xFF).toByte(); v = v ushr 8 }
+            }
+            FileOutputStream(tmp).use { out -> out.write(headPart); out.write(moov) }
+            if (!validatePartialMp4(tmp, moovSize)) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：拼接文件校验不通过，回退在线 URL")
+                tmp.delete(); return false
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmp.renameTo(targetFile)) {
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：tmp 改名失败，回退在线 URL")
+                tmp.delete(); return false
+            }
+            writePreCacheLog("DELAY-PLAY: A 部分下载完成 file=$fileName, 头部=${headPart.size}字节, moov=${moov.size}字节, 文件=${targetFile.length()}字节, 原文件=${total}字节")
+            return true
+        } catch (e: Exception) {
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退在线 URL")
+            try { tmp.delete() } catch (_: Exception) {}
+            return false
+        }
+    }
+
+    private fun downloadPreCacheEpisode(episode: Episode, delayPlayPartial: Boolean = false) {
         val url = episode.audioUrl
         if (url == null || url.isBlank() || !url.startsWith("http")) {
             Log.w(TAG, "Pre-cache: invalid URL for ${episode.title}, skipping: $url")
@@ -3228,6 +3459,28 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         Log.d(TAG, "Pre-cache: downloading ${episode.title} from $url")
         serviceScope.launch {
             try {
+                // v3.2.97: 延播目标 A 部分下载；失败不整档下载，延播走在线 URL
+                if (delayPlayPartial && AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial") {
+                    val partialOk = downloadDelayPlayPartial(url!!, fileName, targetFile)
+                    if (partialOk) {
+                        precacheCompletedCount++
+                        failedPreCacheTargets.remove(fileName)
+                        synchronized(precacheCompletedFileNames) { precacheCompletedFileNames.add(fileName) }
+                        writeServiceLog("notification", "downloadPreCacheEpisode: PARTIAL SUCCESS, file=$fileName, size=${targetFile.length()}")
+                        cleanupPrecacheAudioCache()
+                        try {
+                            getSharedPreferences("cache_episode_mapping", MODE_PRIVATE).edit()
+                                .putString(fileName, com.google.gson.Gson().toJson(episode)).apply()
+                        } catch (_: Exception) {}
+                        isPrecaching = false
+                        Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
+                    } else {
+                        markPreCacheFailed(fileName, episode)
+                        isPrecaching = false
+                        Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+                    }
+                    return@launch
+                }
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 30000
                 connection.readTimeout = 180000

@@ -209,6 +209,11 @@ class SettingsFragment : Fragment() {
             settings.delayPlayNext5Min = isChecked
             save()
         }
+        binding.switchDelayPlayPartial.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            settings.delayPlayDownloadMode = if (isChecked) "partial" else "full"
+            save()
+        }
         binding.switchAutoDownload.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             settings.autoDownload = isChecked
@@ -863,6 +868,7 @@ class SettingsFragment : Fragment() {
         binding.switchAutoSkip.isChecked = settings.autoSkipWater
         binding.switchContinuousPlay.isChecked = settings.continuousPlay
         binding.switchDelayPlay5min.isChecked = settings.delayPlayNext5Min
+        binding.switchDelayPlayPartial.isChecked = settings.delayPlayDownloadMode != "full"
         binding.switchAutoDownload.isChecked = settings.autoDownload
         binding.switchAutoCache.isChecked = settings.autoCache
         binding.switchAudioFocus.isChecked = settings.audioFocus

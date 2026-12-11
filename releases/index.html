@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.96 安装</title>
+<title>RadioApp v3.2.97 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,16 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.96</div>
+  <div class="version">v3.2.97</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.96</h3>
+    <h3>更新内容 v3.2.97</h3>
     <ul>
-      <li>延播专用缓存恢复为只准备「当前播放位置紧邻的下一档不喜欢节目」，不再一次性扫描并下载全天的不喜欢节目</li>
-      <li>这一档播完或被越过后，下一轮预缓存再按新的当前节目准备后面那一档</li>
-      <li>不喜欢节目仍完整写入数据库（不自动播放、不自动预处理）</li>
+      <li>新增「延播缓存只下载前 5 分钟」设置，默认开启：Range 取开头 5 分钟数据加末尾 moov 拼接，约 8 MB，省流量</li>
+      <li>关闭该设置则整档下载，适合网络不稳定或服务器不支持 Range 的情况</li>
+      <li>部分下载失败会自动回退在线播放，不会偷偷改成整档下载；失败原因写入 DELAY-PLAY 日志</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.96.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.97.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
