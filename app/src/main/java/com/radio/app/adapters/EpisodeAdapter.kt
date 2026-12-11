@@ -190,6 +190,16 @@ class EpisodeAdapter(
         val cacheFile = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(ctx), cacheFileName)
         val isCached = cacheFile.exists() && cacheFile.length() > 1024
         if (isCached) {
+            // v3.2.106: 延播"只下载前 5 分钟"的缓存单独显示"缓存 5 分钟"，与整档"已缓存"区分
+            val isPartialDelayCache = com.radio.app.services.RadioPlaybackService
+                .isDelayPlayPartialCacheFile(ctx, cacheFileName)
+            if (isPartialDelayCache) {
+                holder.tvCachedIndicator.text = "缓存 5 分钟"
+                holder.tvCachedIndicator.setTextColor(Color.parseColor("#00ACC1"))
+            } else {
+                holder.tvCachedIndicator.text = "已缓存"
+                holder.tvCachedIndicator.setTextColor(Color.parseColor("#4CAF50"))
+            }
             holder.tvCachedIndicator.visibility = View.VISIBLE
         } else {
             holder.tvCachedIndicator.visibility = View.GONE

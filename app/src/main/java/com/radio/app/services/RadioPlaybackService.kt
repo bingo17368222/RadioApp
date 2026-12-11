@@ -126,6 +126,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         const val BROADCAST_BUFFER_UPDATE = "com.radio.app.BUFFER_UPDATE"
         const val BROADCAST_STATE_CHANGED = "com.radio.app.STATE_CHANGED"
         const val BROADCAST_CACHE_UPDATE = "com.radio.app.CACHE_UPDATE"
+        // v3.2.106: 延播缓存（部分/整档）新增或删除后通知节目单刷新缓存徽标
+        const val ACTION_CACHE_STATE_CHANGED = "com.radio.app.CACHE_STATE_CHANGED"
         const val BROADCAST_EPISODE_CHANGED = "com.radio.app.EPISODE_CHANGED"
         const val EXTRA_BUFFER_PERCENT = "buffer_percent"
         const val EXTRA_IS_PLAYING = "is_playing"
@@ -133,6 +135,31 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         const val EXTRA_CACHE_PATH = "cache_path"
         const val EXTRA_SEEK_PCT = "seek_pct"
         const val EXTRA_SEEK_SEC = "seek_sec"
+
+        /** v3.2.106: 节目单展示用——该缓存文件是否为"只下载前 5 分钟"的延播专用缓存。 */
+        fun isDelayPlayPartialCacheFile(context: Context, fileName: String?): Boolean {
+            if (fileName.isNullOrBlank()) return false
+            return try {
+                val prefs = context.getSharedPreferences("delay_play_cache", Context.MODE_PRIVATE)
+                val delay = prefs.getStringSet("files", emptySet()) ?: emptySet<String>()
+                val full = prefs.getStringSet("full_files", emptySet()) ?: emptySet<String>()
+                delay.contains(fileName) && !full.contains(fileName)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** v3.2.106: 手动删除缓存时同步清掉延播缓存标记，避免标记残留影响展示与名额统计。 */
+        fun forgetDelayPlayCacheMarks(context: Context, fileName: String?) {
+            if (fileName.isNullOrBlank()) return
+            try {
+                val prefs = context.getSharedPreferences("delay_play_cache", Context.MODE_PRIVATE)
+                for (key in listOf("files", "full_files")) {
+                    val set = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: continue
+                    if (set.remove(fileName)) prefs.edit().putStringSet(key, set).apply()
+                }
+            } catch (_: Exception) {}
+        }
 
         fun getLastEpisode(context: Context): Episode? {
             val prefs = context.getSharedPreferences("last_episode", Context.MODE_PRIVATE)
@@ -1550,6 +1577,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (e: Exception) {
             null
         }
+    }
+
+    /** v3.2.106: 缓存文件新增/删除后通知节目单刷新（"已缓存" / "缓存 5 分钟" 互转）。 */
+    private fun sendCacheStateChangedBroadcast() {
+        try {
+            LocalBroadcastManager.getInstance(this)
+                .sendBroadcast(Intent(ACTION_CACHE_STATE_CHANGED))
+        } catch (_: Exception) {}
     }
 
     private fun sendCacheUpdateBroadcast(size: Long, path: String) {
@@ -3598,6 +3633,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         failedPreCacheTargets.remove(fileName)
                         // v3.2.99: 部分下载成功即打延播专用标记（播完即删），不写入整档延播缓存集合（不占名额）
                         markDelayPlayCacheFile(fileName)
+                        sendCacheStateChangedBroadcast()
                         synchronized(precacheCompletedFileNames) { precacheCompletedFileNames.add(fileName) }
                         writeServiceLog("notification", "downloadPreCacheEpisode: PARTIAL SUCCESS (延播缓存, 不计普通名额), file=$fileName, size=${targetFile.length()}")
                         cleanupPrecacheAudioCache()
@@ -3665,6 +3701,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     markDelayPlayFullCacheFile(fileName)
                     writePreCacheLog("DELAY-PLAY: 整档延播缓存完成 file=$fileName, 已计入普通名额(现存整档延播=${fullDelayCachedFileCount()})")
                 }
+                sendCacheStateChangedBroadcast()
                 // v2.4.175: 每次成功下载后按总容量清理，避免预缓存无限增长。
                 cleanupPrecacheAudioCache()
                 // Save cache file -> episode mapping for dislike filtering
@@ -9857,6 +9894,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.99: 同时清除整档延播缓存标记，播放完即释放该档占用的名额
         unmarkDelayPlayFullCacheFile(fname)
         delayPlayCacheFileName = null
+        // v3.2.106: 缓存已删除，通知节目单把"缓存 5 分钟"恢复为未缓存
+        sendCacheStateChangedBroadcast()
     }
 
     /**

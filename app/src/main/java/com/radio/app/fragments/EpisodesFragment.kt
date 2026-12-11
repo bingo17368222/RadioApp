@@ -55,6 +55,12 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
             adapter?.notifyDataSetChanged()
         }
     }
+    // v3.2.106: 延播缓存（部分下载/整档）新增或删除后刷新"已缓存 / 缓存 5 分钟"徽标
+    private val cacheStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            adapter?.notifyDataSetChanged()
+        }
+    }
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
     private val dayFormat = SimpleDateFormat("M/d EEE", Locale.CHINA)
     // v3.1.58: 初始化时优先使用最后播放节目日期，失败则回退到当前系统日期
@@ -161,6 +167,10 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                 segmentsUpdatedReceiver,
                 IntentFilter(RadioPlaybackService.ACTION_SEGMENTS_UPDATED)
             )
+            LocalBroadcastManager.getInstance(requireContext()).registerReceiver(
+                cacheStateReceiver,
+                IntentFilter(RadioPlaybackService.ACTION_CACHE_STATE_CHANGED)
+            )
         } catch (_: Exception) {}
     }
 
@@ -169,6 +179,7 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         // v2.4.176: Stop listening for segment updates.
         try {
             LocalBroadcastManager.getInstance(requireContext()).unregisterReceiver(segmentsUpdatedReceiver)
+            LocalBroadcastManager.getInstance(requireContext()).unregisterReceiver(cacheStateReceiver)
         } catch (_: Exception) {}
     }
 
@@ -650,6 +661,9 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             if (audioCacheFile.exists()) {
                                 audioCacheFile.delete()
                             }
+                            // v3.2.106: 同步清掉延播缓存标记，避免"缓存 5 分钟"标记残留
+                            com.radio.app.services.RadioPlaybackService
+                                .forgetDelayPlayCacheMarks(requireContext(), audioCacheFile.name)
                             // Delete subtitles
                             dbHelper.deleteTranscriptsByEpisode(episode.id)
                             // Delete PCM files
