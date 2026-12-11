@@ -2013,7 +2013,10 @@ class PlayerActivity : AppCompatActivity() {
                     updateSegmentsUI()
                 }
                 val bgEpisodeId = currentEpisode?.id
-                if (!bgEpisodeId.isNullOrBlank() && !segBgGenEpisodeIds.contains(bgEpisodeId)) {
+                if (playbackService?.isDelayPlayActive() == true) {
+                    // v3.2.93: 延播 5 分钟期间只跳过自动分段（含指纹审核）；手动「AI 分段」不受影响
+                    writeJitterLog(" ensureSegmentsForCurrentEpisode: SKIP background segments (delay-play active, episode=$bgEpisodeId)")
+                } else if (!bgEpisodeId.isNullOrBlank() && !segBgGenEpisodeIds.contains(bgEpisodeId)) {
                     segBgGenEpisodeIds.add(bgEpisodeId)
                     writeJitterLog(" ensureSegmentsForCurrentEpisode: 指纹审核移至后台线程 (episode=$bgEpisodeId, dur=$mainDur)")
                     Thread {
@@ -2330,11 +2333,16 @@ class PlayerActivity : AppCompatActivity() {
                     if (pos > 0 && epId.isNotBlank()) {
                         writeJitterLog(" Manual pause: force saving progress pos=$pos, dur=$dur, epId=$epId")
                         // 1. Save to play_progress DB table
-                        try {
-                            val dbHelper = RadioDatabaseHelper.getInstance(this)
-                            dbHelper.savePlayProgress(com.radio.app.models.PlayProgress(episodeId = epId, progress = pos, recordedAt = System.currentTimeMillis()))
-                        } catch (e: Exception) {
-                            writeJitterLog(" Manual pause: savePlayProgress failed: ${e.message}")
+                        if (playbackService?.isDelayPlayActive() == true) {
+                            // v3.2.93: 延播 5 分钟期间不写该节目进度（历史保留）
+                            writeJitterLog(" Manual pause: SKIP play_progress save (delay-play active, epId=$epId, pos=$pos)")
+                        } else {
+                            try {
+                                val dbHelper = RadioDatabaseHelper.getInstance(this)
+                                dbHelper.savePlayProgress(com.radio.app.models.PlayProgress(episodeId = epId, progress = pos, recordedAt = System.currentTimeMillis()))
+                            } catch (e: Exception) {
+                                writeJitterLog(" Manual pause: savePlayProgress failed: ${e.message}")
+                            }
                         }
                         // v2.4.63: 2. Force save to playback_positions SharedPreferences via service
                         // This ensures the position is immediately persisted (not just cached in Activity)
@@ -2351,12 +2359,17 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         // v2.4.63: 4. Update Activity's cached position
                         lastDisplayedPositionMs = pos
-                        getSharedPreferences("player_position_cache", MODE_PRIVATE).edit()
-                            .putLong("cached_position", pos)
-                            .putLong("cached_duration", dur)
-                            .putString("cached_episode_id", epId)
-                            .commit()
-                        writeJitterLog(" Manual pause: position cached and persisted pos=$pos, epId=$epId")
+                        // v3.2.93: 延播 5 分钟期间不缓存该节目进度（否则界面层会把约 5:00 写回并被续播）
+                        if (playbackService?.isDelayPlayActive() == true) {
+                            writeJitterLog(" Manual pause: SKIP position cache (delay-play active, epId=$epId, pos=$pos)")
+                        } else {
+                            getSharedPreferences("player_position_cache", MODE_PRIVATE).edit()
+                                .putLong("cached_position", pos)
+                                .putLong("cached_duration", dur)
+                                .putString("cached_episode_id", epId)
+                                .commit()
+                            writeJitterLog(" Manual pause: position cached and persisted pos=$pos, epId=$epId")
+                        }
                     }
                 } else {
                     service.play()
@@ -3843,7 +3856,8 @@ class PlayerActivity : AppCompatActivity() {
                     // 保存旧节目播放位置到历史记录
                     val oldId = currentEpisode?.id
                     val oldPos = playbackService?.getCurrentPosition() ?: 0L
-                    if (oldId != null) {
+                    // v3.2.93: 延播节目不写播放进度（历史保留）
+                    if (oldId != null && playbackService?.isDelayPlayActive() != true) {
                         dbHelper.savePlayProgress(com.radio.app.models.PlayProgress(episodeId = oldId, progress = oldPos, recordedAt = System.currentTimeMillis()))
                         writeEpisodeLog("[${com.radio.app.RadioApplication.appVersionTag()}] showScheduleDialog: saved old episode position, id=$oldId, pos=$oldPos")
                     }
@@ -4333,11 +4347,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startAiProcessing(taskType: String) {
-        // v3.2.92: 延播 5 分钟期间（接不喜欢节目的前 5 分钟）不参与字幕/分段等处理
-        if (playbackService?.isDelayPlayActive() == true) {
-            writeEpisodeLog("startAiProcessing: delay-play active, skip $taskType task for ${currentEpisode?.title}")
-            return
-        }
+        // v3.2.93: 延播 5 分钟只跳过"自动"预处理；用户手动点字幕/分段必须照常跑完，
+        // 因此这里不做延播拦截（否则进度条/通知被挡、任务却在后台空跑）。
         if (taskType == "subtitle") subtitleProcessing = true
         else if (taskType == "segment") {
             segmentProcessing = true
@@ -5773,7 +5784,7 @@ class PlayerActivity : AppCompatActivity() {
                 // 保存旧节目播放位置
                 val oldId = currentEpisode?.id
                 val oldPos = playbackService?.getCurrentPosition() ?: 0L
-                if (oldId != null && oldPos > 1000) {
+                if (oldId != null && oldPos > 1000 && playbackService?.isDelayPlayActive() != true) {
                     try {
                         val dbHelper = com.radio.app.database.RadioDatabaseHelper.getInstance(this)
                         dbHelper.savePlayProgress(com.radio.app.models.PlayProgress(episodeId = oldId, progress = oldPos, recordedAt = System.currentTimeMillis()))
@@ -5958,16 +5969,22 @@ class PlayerActivity : AppCompatActivity() {
             // Now only skip if not prepared or episode unknown.
             if (isPrepared && epId.isNotBlank()) {
                 lastDisplayedPositionMs = pos
-                getSharedPreferences("player_position_cache", MODE_PRIVATE).edit()
-                    .putLong("cached_position", pos)
-                    .putLong("cached_duration", dur)
-                    .putString("cached_episode_id", epId)
-                    .apply()
-                // v3.1.117: 更新播放历史中的最后播放位置
-                if (pos > 0) {
-                    PlayHistoryUtils.updatePosition(this@PlayerActivity, epId, pos)
+                if (playbackService?.isDelayPlayActive() == true) {
+                    // v3.2.93: 延播 5 分钟期间不写该节目进度缓存（历史位置照常更新）
+                    if (pos > 0) PlayHistoryUtils.updatePosition(this@PlayerActivity, epId, pos)
+                    writeJitterLog("onPause: SKIP position cache (delay-play active, pos=$pos, epId=$epId)")
+                } else {
+                    getSharedPreferences("player_position_cache", MODE_PRIVATE).edit()
+                        .putLong("cached_position", pos)
+                        .putLong("cached_duration", dur)
+                        .putString("cached_episode_id", epId)
+                        .apply()
+                    // v3.1.117: 更新播放历史中的最后播放位置
+                    if (pos > 0) {
+                        PlayHistoryUtils.updatePosition(this@PlayerActivity, epId, pos)
+                    }
+                    writeJitterLog("onPause: cached position=$pos (uiPos=$lastDisplayedPositionMs), duration=$dur, episodeId=$epId (prepared=true)")
                 }
-                writeJitterLog("onPause: cached position=$pos (uiPos=$lastDisplayedPositionMs), duration=$dur, episodeId=$epId (prepared=true)")
             } else {
                 writeJitterLog("onPause: SKIPPED position cache (prepared=$isPrepared, pos=$pos, dur=$dur, epId=$epId) - keeping previous cache")
             }

@@ -102,8 +102,8 @@ class AppSettings private constructor() {
     var audioFocus: Boolean = true
     var continuousPlay: Boolean = true
 
-    // v3.2.92: 延播 5 分钟——节目播完后，先把播放计划里下一个节目（不受不喜欢限制）
-    // 接过来播 5 分钟，到点后再按播放计划跳到下一个喜欢的节目。
+    // v3.2.93: 延播 5 分钟——节目播完后取时间上紧邻的下一档节目，若它是"不喜欢"，
+    // 自动接它的前 5 分钟；到点后按播放计划接下一个喜欢的节目。
     var delayPlayNext5Min: Boolean = true
     var autoSkipWater: Boolean = true
     var autoDownload: Boolean = false

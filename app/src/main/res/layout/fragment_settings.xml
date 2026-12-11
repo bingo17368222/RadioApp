@@ -238,7 +238,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="节目播完先接下一个节目前 5 分钟（不受不喜欢限制，不参与分段处理），到点后再按播放计划跳到喜欢的节目"
+                    android:text="节目播完后，若时间上紧邻的下一档节目是「不喜欢」，自动接它的前 5 分钟（不进入播放计划），到点后再跳到下一个喜欢的节目"
                     android:textColor="?attr/appTextSecondary"
                     android:textSize="12sp"
                     android:layout_marginTop="2dp" />

@@ -275,11 +275,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private var autoSkipRunnable: Runnable? = null
     private var continuousPlay = true
 
-    // v3.2.92: 延播 5 分钟——节目播完后先接播放计划下一个节目（不受不喜欢限制）播 5 分钟，
-    // 到点后再按播放计划跳到下一个喜欢的节目。延播期间不参与分段等处理。
-    private var delayPlay5MinEnabled = true
+    // v3.2.93: 延播 5 分钟——当前节目播完后取"时间上紧邻的下一档节目"，若它是"不喜欢"，
+    // 自动接它的前 5 分钟；延播节目不进入播放计划，也不推动播放计划（不取队列）。
     @Volatile private var delayPlayActive = false
-    // v3.2.92: 延播专用缓存文件名——延播节目照常下载，播完 5 分钟即删除
+    // v3.2.93: 正在延播的节目 ID——延播期间禁止把该节目的播放进度写回 playback_positions
+    @Volatile private var delayPlayEpisodeId: String? = null
+    // v3.2.93: 延播专用缓存文件名——预缓存提前下载，5 分钟播完即删除
     @Volatile private var delayPlayCacheFileName: String? = null
     private val delayPlayHandler = Handler(Looper.getMainLooper())
     private var delayPlayRunnable: Runnable? = null
@@ -1304,6 +1305,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val ep = currentEpisode ?: return
         val episodeKey = ep.id ?: ""
         if (episodeKey.isBlank() || isLive) return
+        // v3.2.93: 延播节目不写播放进度（历史保留）
+        if (!delayPlayEpisodeId.isNullOrBlank() && episodeKey == delayPlayEpisodeId) {
+            writeServiceLog("playback", " seekTo: SKIP position save (delay-play episode $episodeKey)")
+            return
+        }
         getSharedPreferences("playback_positions", MODE_PRIVATE)
             .edit().putLong(episodeKey, target).apply()
         writeServiceLog("playback", " seekTo: verified actualPos=$actualPos, saved position=$target for episodeId=$episodeKey")
@@ -1360,9 +1366,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun startBackgroundDownload() {
         if (isLive) return
         val url = currentStreamUrl
-        // v3.2.92: 延播节目照常下载缓存（标记延播专用，播完 5 分钟即删）
+        // v3.2.93: 延播节目照常下载缓存，并标记为延播专用（5 分钟播完即删）
         if (delayPlayActive && url.isNotBlank()) {
             delayPlayCacheFileName = extractCacheFileName(url)
+            markDelayPlayCacheFile(delayPlayCacheFileName)
         }
         if (url.isBlank() || !url.startsWith("http")) return
         if (downloadActive.get()) return  // 已有下载任务进行中
@@ -1815,7 +1822,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             writePreCacheLog("triggerPreCache: paused (seek within ${now - lastSeekAtMs}ms)")
             return
         }
-        // v3.2.92: 延播期间预缓存照常运行（会提前下载延播目标节目），仅记录延播专用标记
+        // v3.2.93: 延播期间的预缓存（下载）照常运行——延播目标节目由下方"延播专用缓存"分支优先下载
         if (!continueChain && now - lastPreCacheCheckTime < 120_000) {
             // [v2.2.6] Throttle: don't re-check within 2 minutes (was 30s, too frequent)
             return
@@ -1979,6 +1986,21 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         writeServiceLog("notification", "triggerPreCache: preCacheList.size=${preCacheList.size}, currentIdx=$currentIdx, cachedFiles.size=${cachedFiles.size}")
         writeServiceLog("notification", "triggerPreCache: preCacheList episodes: ${preCacheList.map { "${it.id}:${it.title}[${it.broadcastAt?.take(10) ?: "?"}]" }}")
         writeServiceLog("notification", "triggerPreCache: currentEp id=${currentEp.id}, title=${currentEp.title}, date=${currentEp.broadcastAt?.take(10) ?: "?"}")
+
+        // v3.2.93: 延播 5 分钟专用缓存优先下载——"时间上紧邻的下一档不喜欢节目"常规预缓存会跳过，
+        // 这里单独提前下载并标记为延播专用缓存（5 分钟播完即删），保证节目播完能立刻接上。
+        if (settings.delayPlayNext5Min && !delayPlayActive) {
+            val delayTarget = findNextAdjacentEpisode()
+            if (isDelayPlayCandidate(delayTarget, settings)) {
+                val delayFile = extractCacheFileName(delayTarget!!.audioUrl)
+                if (delayFile.isNotBlank() && delayFile !in cachedNames && !isPreCacheFailedNow(delayFile)) {
+                    markDelayPlayCacheFile(delayFile)
+                    writePreCacheLog("triggerPreCache: 优先下载延播专用缓存 ep=${delayTarget!!.id}, file=$delayFile")
+                    downloadPreCacheEpisode(delayTarget!!)
+                    return
+                }
+            }
+        }
 
         // v3.0.5-fix: 按顺序填充当前节目之后前 targetCount 个有效节目中的空缺，
         // 避免因为更后面已有足够缓存而过早停止，导致中间的节目（如周四/周五）被跳过。
@@ -3367,11 +3389,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 后续字幕生成时可直接使用预解码的PCM文件，跳过下载和解码阶段
      */
     private fun startPcmPreDecode(episodeId: String, audioFile: File, episodeTitle: String) {
-        // v3.2.92: 延播专用缓存不预生成 PCM——延播节目不参与分段等处理，PCM 无用武之地
-        if (delayPlayActive) {
-            writePreCacheLog("startPcmPreDecode: skipped (delay-play cache, episode=$episodeTitle)")
-            return
-        }
+        // v3.2.93: 延播期间只跳过"自动"预处理；用户手动生成字幕触发的 PCM 解码照常执行
         if (episodeId.isBlank()) {
             writePreCacheLog("startPcmPreDecode: empty episodeId, skipping PCM pre-decode")
             return
@@ -3441,6 +3459,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 从正常播放缓存（startBackgroundDownload）和预缓存下载（downloadPreCacheEpisode）都会调用
      */
     private fun startPcmPreDecodeIfNeeded() {
+        // v3.2.93: 延播期间跳过自动 PCM 预生成（手动生成字幕触发的 PCM 不受影响）
+        if (delayPlayActive) {
+            writePreCacheLog("startPcmPreDecodeIfNeeded: skipped (delay-play active)")
+            return
+        }
         val appSettings = AppSettings.getInstance(this)
         if (!appSettings.enablePreprocessing) {
             writePreCacheLog("startPcmPreDecodeIfNeeded: preprocessing disabled, skipping")
@@ -3570,6 +3593,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 使用Whisper base模型，预生成字幕的节目数取自设置中的预缓存节目个数
      */
     private fun startPreCacheSubtitleGeneration(episode: Episode) {
+        // v3.2.93: 延播期间跳过自动字幕生成；延播专用缓存节目只播 5 分钟即删，不自动生成
+        if (delayPlayActive) {
+            writePreCacheLog("startPreCacheSubtitleGeneration: skipped (delay-play active)")
+            return
+        }
+        if (isDelayPlayCacheFile(extractCacheFileName(episode.audioUrl))) {
+            writePreCacheLog("startPreCacheSubtitleGeneration: skipped (delay-play cache file, ep=${episode.id})")
+            return
+        }
         val appSettings = AppSettings.getInstance(this)
         // v2.4.96: Check independent pre-generate subtitles toggle
         if (!appSettings.enablePreGenerateSubtitles) {
@@ -3690,6 +3722,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     private fun startPreCachePcmGeneration(episode: Episode) {
+        // v3.2.93: 延播期间跳过自动 PCM/预分段；延播专用缓存节目只播 5 分钟即删，不自动生成
+        if (delayPlayActive) {
+            writePreCacheLog("startPreCachePcmGeneration: skipped (delay-play active)")
+            return
+        }
+        if (isDelayPlayCacheFile(extractCacheFileName(episode.audioUrl))) {
+            writePreCacheLog("startPreCachePcmGeneration: skipped (delay-play cache file, ep=${episode.id})")
+            return
+        }
         val episodeId = episode.id ?: return
         if (episodeId.isBlank()) return
         val audioUrl = episode.audioUrl ?: return
@@ -3987,6 +4028,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * Only runs when subtitle generation service is idle (not busy with other tasks).
      */
     private fun patrolSubtitleGeneration() {
+        // v3.2.93: 延播 5 分钟期间跳过自动字幕/PCM/分段巡检（用户手动操作不受影响）
+        if (delayPlayActive) {
+            writePreCacheLog("patrolSubtitle: skipped (delay-play active)")
+            return
+        }
         val appSettings = AppSettings.getInstance(this)
         // v3.1.61: 是否预生成PCM由预处理开关和预生成开关共同决定。
         // 两个开关都关闭时，不生成PCM，但巡逻本身继续执行（检查缓存等）。
@@ -5080,6 +5126,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             return
         }
         val ep = currentEpisode ?: return
+        // v3.2.93: 延播 5 分钟期间不写入该节目的播放进度（历史照常记录），
+        // 否则周期保存会把 5:00 写回 playback_positions，导致下次从 5 分钟处续播。
+        if (!delayPlayEpisodeId.isNullOrBlank() && ep.id == delayPlayEpisodeId) {
+            writeServiceLog("playback", " saveCurrentPosition: SKIP (delay-play episode ${ep.id})")
+            return
+        }
         val pos = getCurrentPosition()  // [v2.0.62] Use authoritative position
         // v2.4.36: Allow saving even at pos=0 - previously pos<=0 was skipped, but
         // this meant if user started playing from beginning, position was never saved.
@@ -5191,6 +5243,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      */
     fun forceSaveCurrentPosition() {
         val ep = currentEpisode ?: return
+        // v3.2.93: 延播节目进度不落盘（历史保留）
+        if (!delayPlayEpisodeId.isNullOrBlank() && ep.id == delayPlayEpisodeId) {
+            writeServiceLog("playback", " forceSaveCurrentPosition: SKIP (delay-play episode ${ep.id})")
+            return
+        }
         val pos = getCurrentPosition()
         if (pos < 0) return
         // v2.4.133: Add forward delta check (same as saveCurrentPosition).
@@ -6205,7 +6262,6 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val prefMgr = PreferenceManager(this)
         val settings: AppSettings = prefMgr.loadSettings()
         continuousPlay = settings.continuousPlay
-        delayPlay5MinEnabled = settings.delayPlayNext5Min
         savePlaybackPosition = settings.savePlaybackPosition
         // 从 radio_app_settings 读取（与 AppSettings.save() 和热切换监听器使用同一文件）
         val appPrefs = getSharedPreferences("radio_app_settings", Context.MODE_PRIVATE)
@@ -6578,7 +6634,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         episode: Episode?,
         live: Boolean,
         startPositionMs: Long = -1L,
-        trustExplicitStartPos: Boolean = false  // v3.1.229-fix: 用户显式指定位置(如历史点击)时信任传入值，跳过prefs覆盖
+        trustExplicitStartPos: Boolean = false,  // v3.1.229-fix: 用户显式指定位置(如历史点击)时信任传入值，跳过prefs覆盖
+        delayPlay: Boolean = false  // v3.2.93: 本次切换是延播 5 分钟启动（不重建/推动播放计划）
     ) {
         // [v2.3.2] Null-safety: episode can be null in rare race conditions
         if (episode == null) {
@@ -6586,11 +6643,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             writeServiceLog("playback", "playEpisode: episode is NULL, ignoring")
             return
         }
-        // v3.2.92: 任何节目切换都取消进行中的延播 5 分钟定时器与状态
-        // （延播自身的启动调用会先走到这里清理旧状态，随后在调用方重新置位）
+        // v3.2.93: 任何节目切换都取消进行中的延播 5 分钟定时器；
+        // 仅当本次切换本身是延播启动时才保持延播状态（用于跳过播放计划重建、标记延播专用缓存）
         delayPlayRunnable?.let { delayPlayHandler.removeCallbacks(it) }
         delayPlayRunnable = null
-        delayPlayActive = false
+        delayPlayActive = delayPlay
+        val previousDelayPlayEpisodeId = delayPlayEpisodeId
 
         // v2.4.106: Force-save current episode's position BEFORE switching.
         // Previously, position was only saved by periodic timer (every 5s) and
@@ -6599,7 +6657,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (currentEpisode != null && currentEpisode?.id != episode.id) {
             val oldEp = currentEpisode!!
             val oldPos = getCurrentPosition()
-            if (oldPos > 1000 && oldEp.id?.isNotBlank() == true) {
+            if (!previousDelayPlayEpisodeId.isNullOrBlank() && oldEp.id == previousDelayPlayEpisodeId) {
+                // v3.2.93: 延播节目不写播放进度（历史保留），避免把约 5:00 的进度写回后下次从此续播
+                writeServiceLog("playback", " playEpisode: SKIP force-save for delay-play episode ${oldEp.id} (pos=$oldPos)")
+            } else if (oldPos > 1000 && oldEp.id?.isNotBlank() == true) {
                 // v2.4.121: Removed forward delta check (was staleDelta > 120000).
                 // The 120s threshold was rejecting valid positions after 2 min of playback.
                 val staleDelta = if (episodeStartPos > 0) oldPos - episodeStartPos else 0
@@ -6626,6 +6687,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             // v2.4.108: episodeSwitching flag (set above) now blocks saveCurrentPosition
             // until STATE_READY fires for the new episode. No need for lastPositionRestoreTime.
+        }
+        // v3.2.93: 切离延播节目后解除标记——该节目将来被正常播放时仍可正常保存进度
+        if (!previousDelayPlayEpisodeId.isNullOrBlank() && previousDelayPlayEpisodeId != episode.id) {
+            delayPlayEpisodeId = null
         }
 
         // v2.4.125: Shadow the parameter with a mutable local var so we can verify and adjust it.
@@ -6961,10 +7026,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.4-fix: 同步构建播放计划列表（futurePlannedEpisodes），确保UI立即读到最新计划。
         // 根因：异步调用可能导致用户打开播放计划对话框时futurePlannedEpisodes还未更新，
         // 显示的是旧节目（前一次切换）的计划列表。同步构建后，用户每次切歌都能看到正确计划。
-        buildPlaybackSchedule()
-        serviceScope.launch(Dispatchers.IO) {
-            // 异步部分：仅预载下下个节目的分段
-            preloadNextEpisodeSegments()
+        // v3.2.93: 延播节目不进入播放计划，也不推动播放计划——切到延播节目时不重建队列，
+        // 保留原计划队列（其队头正是该不喜欢节目之后的第一个喜欢节目），5 分钟后再按它继续。
+        if (!delayPlayActive) {
+            buildPlaybackSchedule()
+            serviceScope.launch(Dispatchers.IO) {
+                // 异步部分：仅预载下下个节目的分段
+                preloadNextEpisodeSegments()
+            }
+        } else {
+            writeServiceLog("schedule", " playEpisode: delay-play episode, skip buildPlaybackSchedule (不进入/不推动播放计划)")
         }
     }
 
@@ -9243,80 +9314,208 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 自动播放下一个节目（服务端直接执行，跳过不喜欢的节目）
      * 然后通过回调通知 Activity 更新 UI
      */
-    /** v3.2.92: 是否处于延播 5 分钟状态（供界面层跳过分段等处理）。 */
+    /** v3.2.93: 是否处于延播 5 分钟状态（供界面层/自动流程区分延播期间）。 */
     fun isDelayPlayActive(): Boolean = delayPlayActive
 
+    // v3.2.93: 延播专用缓存标记（文件名集合，持久化）——预缓存提前下载，5 分钟播完即删除
+    private fun delayPlayCachePrefs() = getSharedPreferences("delay_play_cache", MODE_PRIVATE)
+
+    private fun markDelayPlayCacheFile(fileName: String?) {
+        if (fileName.isNullOrBlank()) return
+        try {
+            val prefs = delayPlayCachePrefs()
+            val files = prefs.getStringSet("files", emptySet())?.toMutableSet() ?: mutableSetOf()
+            // 清理已被删除的旧标记，避免集合无限增长
+            val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this)
+            val it = files.iterator()
+            while (it.hasNext()) {
+                if (!java.io.File(dir, it.next()).exists()) it.remove()
+            }
+            if (files.add(fileName)) {
+                prefs.edit().putStringSet("files", files).apply()
+            }
+            writePreCacheLog("markDelayPlayCacheFile: $fileName 标记为延播专用缓存（5 分钟播完即删）")
+        } catch (_: Exception) {}
+    }
+
+    private fun unmarkDelayPlayCacheFile(fileName: String?) {
+        if (fileName.isNullOrBlank()) return
+        try {
+            val prefs = delayPlayCachePrefs()
+            val files = prefs.getStringSet("files", emptySet())?.toMutableSet() ?: mutableSetOf()
+            if (files.remove(fileName)) prefs.edit().putStringSet("files", files).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun isDelayPlayCacheFile(fileName: String?): Boolean {
+        if (fileName.isNullOrBlank()) return false
+        return try {
+            delayPlayCachePrefs().getStringSet("files", emptySet())?.contains(fileName) == true
+        } catch (_: Exception) { false }
+    }
+
+    /** v3.2.93: 删除延播专用缓存文件（5 分钟播完调用）。 */
+    private fun releaseDelayPlayCache() {
+        val fname = delayPlayCacheFileName ?: return
+        try {
+            val f = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(this), fname)
+            if (f.exists() && f.delete()) {
+                writeServiceLog("notification", "delayPlay: 已删除延播专用缓存 $fname")
+            }
+        } catch (e: Exception) {
+            writeServiceLog("notification", "delayPlay: 删除延播缓存失败 ${e.message}")
+        }
+        unmarkDelayPlayCacheFile(fname)
+        delayPlayCacheFileName = null
+    }
+
     /**
-     * v3.2.92: 延播 5 分钟入口。
-     * 触发条件：开关开启，且播放计划队列头是"不喜欢"的节目（连续两个喜欢的节目不触发，走正常连播）。
-     * 满足则取出该节目直接播放（不受不喜欢限制），并启动 5 分钟定时器；
-     * 到点后若当前节目仍是不喜欢的，走正常 autoPlayNextEpisode 跳到播放计划里下一个喜欢的节目。
-     * 延播期间 delayPlayActive=true，分段等处理流程据此跳过。
+     * v3.2.93: 取"时间上紧邻的下一档节目"（不区分喜欢/不喜欢）。
+     * 只用本地数据（当日节目单 DB + 预缓存队列 + 当日保存列表），避免主线程网络请求。
+     * 排序键与 buildPlaybackSchedule 一致：日期 → ID 序号（跨天节目按同名档位归位）→ startTime。
+     */
+    private fun findNextAdjacentEpisode(): Episode? {
+        val cur = currentEpisode ?: return null
+        val curId = cur.id ?: ""
+        val curDate = cur.broadcastAt?.take(10) ?: ""
+        val curUrl = cur.audioUrl ?: ""
+
+        val pool = mutableListOf<Episode>()
+        if (curDate.isNotBlank() && !cur.stationId.isNullOrBlank()) {
+            try {
+                pool.addAll(RadioDatabaseHelper.getInstance(this)
+                    .getEpisodesByDateAndStation(cur.stationId, curDate))
+            } catch (_: Exception) {}
+        }
+        pool.addAll(prunePreCacheList())
+        pool.addAll(loadEpisodeList())
+
+        var list = dedupeEpisodesByUrl(pool).distinctBy { it.id }
+            .filter { !isPlaceholderTitle(it.title) }
+        // startTime 为 0 时从 broadcastAt 推导，保证同日排序稳定
+        list = list.map { ep ->
+            if (ep.startTime <= 0 && !ep.broadcastAt.isNullOrBlank() && ep.broadcastAt!!.length >= 16) {
+                try {
+                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.getDefault())
+                    sdf.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+                    val parsed = sdf.parse(ep.broadcastAt!!)?.time ?: 0L
+                    if (parsed > 0) ep.copy(startTime = parsed) else ep
+                } catch (_: Exception) { ep }
+            } else ep
+        }
+        val titleIndexMap = HashMap<String, Int>()
+        for (ep in list) {
+            if (ep.id?.endsWith("-cross") == true) continue
+            val idxNum = extractEpisodeIndex(ep)
+            val title = ep.title ?: ""
+            if (idxNum != Int.MAX_VALUE && title.isNotBlank()) {
+                val prev = titleIndexMap[title]
+                if (prev == null || idxNum < prev) titleIndexMap[title] = idxNum
+            }
+        }
+        list = list.sortedWith(
+            compareBy<Episode> { it.broadcastAt?.take(10) ?: "" }
+                .thenBy { ep ->
+                    if (ep.id?.endsWith("-cross") == true) titleIndexMap[ep.title ?: ""] ?: Int.MAX_VALUE
+                    else extractEpisodeIndex(ep)
+                }
+                .thenBy { it.startTime }
+        )
+
+        val curFile = curUrl.substringAfterLast("/").substringBefore(".")
+        val curIdx = list.indexOfFirst { ep ->
+            ep.id == curId || (curId.endsWith("-cross") && ep.id == curId.removeSuffix("-cross")) ||
+                (curUrl.isNotBlank() && ep.audioUrl == curUrl) ||
+                (curFile.isNotBlank() && ep.audioUrl.substringAfterLast("/").substringBefore(".") == curFile)
+        }
+        if (curIdx < 0) {
+            // 兜底：同日期按 ID 序号取当前节目之后的第一条
+            val curIdxNum = extractEpisodeIndex(cur)
+            if (curDate.isNotBlank() && curIdxNum != Int.MAX_VALUE) {
+                return list.firstOrNull {
+                    it.broadcastAt?.take(10) == curDate && extractEpisodeIndex(it) > curIdxNum
+                }
+            }
+            writeNotifDetailLog("delayPlay: 当前节目不在本地节目单中，无法定位时间上紧邻的下一档")
+            return null
+        }
+        for (i in (curIdx + 1) until list.size) {
+            val ep = list[i]
+            if (ep.id == curId) continue
+            return ep
+        }
+        return null
+    }
+
+    /** v3.2.93: 节目是否满足"延播 5 分钟"条件（不喜欢、且非无需预处理）。 */
+    private fun isDelayPlayCandidate(ep: Episode?, settings: AppSettings): Boolean {
+        if (ep == null) return false
+        if (ep.id.isNullOrBlank() || ep.audioUrl.isBlank()) return false
+        if (isPlaceholderTitle(ep.title)) return false
+        if (settings.isNoPreprocess(ep.id ?: "")) return false
+        return settings.isDisliked(ep.id) || settings.isDislikedByTitle(ep.stationId, ep.title)
+    }
+
+    /**
+     * v3.2.93: 延播 5 分钟入口。
+     * 触发条件：开关开启，且"时间上紧邻的下一档节目"是"不喜欢"的（不再看播放计划队列头）。
+     * 满足则从头播放该节目前 5 分钟（不受不喜欢限制）；延播节目不进入/不推动播放计划。
+     * 到点后按既有播放计划接下一个喜欢的节目，并删除延播专用缓存。
      * 返回 true = 已进入延播，调用方应直接返回。
      */
     private fun startDelayPlayIfNextDisliked(settings: AppSettings): Boolean {
         if (delayPlayActive) return false
-        var candidate: Episode? = null
-        synchronized(futurePlannedEpisodes) {
-            val head = futurePlannedEpisodes.firstOrNull() ?: return false
-            val curDateCmp = currentEpisode?.broadcastAt?.take(10)
-            val epDateCmp = head.broadcastAt?.take(10)
-            // 与正常逻辑一致：日期早于当前节目的旧数据不取
-            if (curDateCmp != null && epDateCmp != null && epDateCmp < curDateCmp) return false
-            val disliked = settings.isDisliked(head.id) || settings.isDislikedByTitle(head.stationId, head.title)
-            // 下一个节目是喜欢的 → 不延播，返回 false 走正常连播
-            if (!disliked) return false
-            // 不预处理节目照常跳过
-            if (settings.isNoPreprocess(head.id ?: "")) return false
-            futurePlannedEpisodes.remove(head)
-            candidate = head
+        if (!settings.delayPlayNext5Min) return false
+        val ep = findNextAdjacentEpisode()
+        if (!isDelayPlayCandidate(ep, settings)) {
+            writeNotifDetailLog("delayPlay: 时间上紧邻的下一档 ${ep?.title}(${ep?.id}) 非延播目标（喜欢/无需预处理/无效），走正常连播")
+            return false
         }
-        val ep = candidate ?: return false
-        // 标记延播专用缓存：无论预缓存提前下载还是播放中下载，播完 5 分钟统一删除
-        delayPlayCacheFileName = try { extractCacheFileName(ep.audioUrl) } catch (_: Exception) { null }
-        writeNotifDetailLog("delayPlay: 接不喜欢节目 ${ep.title} (${ep.id}) 播前 5 分钟（不参与分段处理，缓存=${delayPlayCacheFileName} 播完即删）")
-        writeServiceLog("notification", "delayPlay: ${ep.title} (${ep.id}) 前5分钟开始")
-        // 先切换（playEpisode 会清理上一轮延播状态与定时器），再置本轮延播状态
-        playEpisode(ep, false)
+        val target = ep!!
+        delayPlayEpisodeId = target.id
+        delayPlayCacheFileName = try { extractCacheFileName(target.audioUrl) } catch (_: Exception) { null }
+        markDelayPlayCacheFile(delayPlayCacheFileName)
+        writeNotifDetailLog("delayPlay: 接不喜欢节目 ${target.title} (${target.id}) 播前 5 分钟（不进入播放计划，缓存=${delayPlayCacheFileName} 播完即删）")
+        writeServiceLog("notification", "delayPlay: ${target.title} (${target.id}) 前5分钟开始")
+        // 从头播放（显式 0 位置，不沿用旧进度）；playEpisode 保留延播状态并跳过播放计划重建
+        playEpisode(target, false, 0L, trustExplicitStartPos = true, delayPlay = true)
+        if (currentEpisode?.id != target.id) {
+            // 切换未生效（如音频地址异常）：立即退出延播状态，避免后续自动流程一直被跳过
+            writeNotifDetailLog("delayPlay: 延播节目切换未生效，放弃本轮延播")
+            delayPlayActive = false
+            delayPlayEpisodeId = null
+            return false
+        }
         delayPlayActive = true
-        // 5 分钟定时器：到点后按播放计划跳到下一个喜欢的节目
+        // 5 分钟定时器：删除延播专用缓存，再按既有播放计划接下一个喜欢的节目
         delayPlayRunnable?.let { delayPlayHandler.removeCallbacks(it) }
         val task = Runnable {
             delayPlayActive = false
             val cur = currentEpisode
-            val st = AppSettings.getInstance(this)
-            val curDisliked = cur != null && (st.isDisliked(cur.id) || st.isDislikedByTitle(cur.stationId, cur.title))
-            writeNotifDetailLog("delayPlay: 5 分钟到，当前=${cur?.title} disliked=$curDisliked")
-            // 播完 5 分钟：清除延播节目进度 + 删除延播专用缓存（须在跳转前，clearSavedPosition 读 currentEpisode）
-            clearSavedPosition()
-            delayPlayCacheFileName?.let { fname ->
-                try {
-                    val f = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(this), fname)
-                    if (f.exists() && f.delete()) {
-                        writeServiceLog("notification", "delayPlay: 已删除延播专用缓存 $fname")
-                    }
-                } catch (e: Exception) {
-                    writeServiceLog("notification", "delayPlay: 删除延播缓存失败 ${e.message}")
-                }
-                delayPlayCacheFileName = null
+            if (cur?.id != target.id) {
+                writeNotifDetailLog("delayPlay: 5 分钟到，但当前节目已切为 ${cur?.title}，放弃本轮跳转")
+                releaseDelayPlayCache()
+                return@Runnable
             }
-            if (curDisliked) {
-                autoPlayNextEpisode()
-            }
+            writeNotifDetailLog("delayPlay: 5 分钟到，当前=${cur?.title}，按播放计划接下一个喜欢的节目（不回填延播节目进度）")
+            // 延播期间该节目进度一律未落盘，这里只删缓存，不再清/写任何进度
+            releaseDelayPlayCache()
+            autoPlayNextEpisode(skipDelayPlay = true)
         }
         delayPlayRunnable = task
         delayPlayHandler.postDelayed(task, 5 * 60 * 1000L)
         return true
     }
 
-    private fun autoPlayNextEpisode() {
-        writeNotifDetailLog("autoPlayNextEpisode: START, currentEpisode=${currentEpisode?.title}")
+    private fun autoPlayNextEpisode(skipDelayPlay: Boolean = false) {
+        writeNotifDetailLog("autoPlayNextEpisode: START, currentEpisode=${currentEpisode?.title}, skipDelayPlay=$skipDelayPlay")
         if (currentEpisode == null) return
         try {
             val settings = AppSettings.getInstance(this)
-            // v3.2.92: 延播 5 分钟——仅当播放计划的下一个节目是"不喜欢"的才触发；
+            // v3.2.93: 延播 5 分钟——仅当"时间上紧邻的下一档节目"是"不喜欢"的才触发；
             // 连续两个喜欢的节目走正常连播，不延播。开关实时读取，设置页改动立即生效。
-            if (settings.delayPlayNext5Min && startDelayPlayIfNextDisliked(settings)) {
+            // skipDelayPlay=true 表示本轮由延播定时器发起，直接接播放计划里的下一个喜欢节目。
+            if (!skipDelayPlay && settings.delayPlayNext5Min && startDelayPlayIfNextDisliked(settings)) {
                 writeNotifDetailLog("autoPlayNextEpisode: delay-play 5min started for disliked next episode")
                 return
             }
