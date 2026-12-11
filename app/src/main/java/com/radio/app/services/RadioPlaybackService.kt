@@ -3367,6 +3367,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 后续字幕生成时可直接使用预解码的PCM文件，跳过下载和解码阶段
      */
     private fun startPcmPreDecode(episodeId: String, audioFile: File, episodeTitle: String) {
+        // v3.2.92: 延播专用缓存不预生成 PCM——延播节目不参与分段等处理，PCM 无用武之地
+        if (delayPlayActive) {
+            writePreCacheLog("startPcmPreDecode: skipped (delay-play cache, episode=$episodeTitle)")
+            return
+        }
         if (episodeId.isBlank()) {
             writePreCacheLog("startPcmPreDecode: empty episodeId, skipping PCM pre-decode")
             return
