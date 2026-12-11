@@ -3242,18 +3242,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             c.setRequestProperty("Range", "bytes=$start-$end")
             c.connect()
             if (c.responseCode != 206) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：服务器未返回 206 code=${c.responseCode}，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：服务器未返回 206 code=${c.responseCode}，回退整档下载")
                 null
             } else {
                 val expect = end - start + 1
                 val data = c.inputStream.use { it.readBytes() }
                 if (data.size.toLong() != expect) {
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：Range 长度不符 ${data.size}/$expect，回退在线 URL")
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：Range 长度不符 ${data.size}/$expect，回退整档下载")
                     null
                 } else data
             }
         } catch (e: Exception) {
-            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退在线 URL")
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退整档下载")
             null
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
@@ -3340,7 +3340,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             headConn.connect()
             try {
                 if (headConn.responseCode !in 200..299) {
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：HEAD HTTP ${headConn.responseCode}，回退在线 URL")
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：HEAD HTTP ${headConn.responseCode}，回退整档下载")
                     return false
                 }
                 total = headConn.contentLengthLong
@@ -3349,11 +3349,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 headConn.disconnect()
             }
             if (total <= 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：无法获取总大小，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：无法获取总大小，回退整档下载")
                 return false
             }
             if (acceptRanges != null && !acceptRanges.lowercase().contains("bytes")) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：Accept-Ranges=$acceptRanges，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：Accept-Ranges=$acceptRanges，回退整档下载")
                 return false
             }
             if (httpRangeGet(url, 0, 0) == null) return false
@@ -3375,12 +3375,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 i++
             }
             if (moovAt < 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 不在文件末尾，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 不在文件末尾，回退整档下载")
                 return false
             }
             val moov = tail.copyOfRange(moovAt, tail.size)
             val headBytes = calcFirst300sBytes(moov) ?: run {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 解析失败，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 解析失败，回退整档下载")
                 return false
             }
 
@@ -3397,12 +3397,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 p += sz.toInt()
             }
             if (mdatDataStart < 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：未找到 mdat，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：未找到 mdat，回退整档下载")
                 return false
             }
             val headEnd = mdatDataStart + headBytes - 1
             if (headEnd >= total) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：头部区间越界，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：头部区间越界，回退整档下载")
                 return false
             }
             val headPart = httpRangeGet(url, 0, headEnd) ?: return false
@@ -3418,18 +3418,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             FileOutputStream(tmp).use { out -> out.write(headPart); out.write(moov) }
             if (!validatePartialMp4(tmp, moovSize)) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：拼接文件校验不通过，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：拼接文件校验不通过，回退整档下载")
                 tmp.delete(); return false
             }
             if (targetFile.exists()) targetFile.delete()
             if (!tmp.renameTo(targetFile)) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：tmp 改名失败，回退在线 URL")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：tmp 改名失败，回退整档下载")
                 tmp.delete(); return false
             }
             writePreCacheLog("DELAY-PLAY: A 部分下载完成 file=$fileName, 头部=${headPart.size}字节, moov=${moov.size}字节, 文件=${targetFile.length()}字节, 原文件=${total}字节")
             return true
         } catch (e: Exception) {
-            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退在线 URL")
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退整档下载")
             try { tmp.delete() } catch (_: Exception) {}
             return false
         }
@@ -3459,7 +3459,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         Log.d(TAG, "Pre-cache: downloading ${episode.title} from $url")
         serviceScope.launch {
             try {
-                // v3.2.97: 延播目标 A 部分下载；失败不整档下载，延播走在线 URL
+                // v3.2.98: 延播目标 A 部分下载；失败清理半成品后回退整档下载，不改成在线流
                 if (delayPlayPartial && AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial") {
                     val partialOk = downloadDelayPlayPartial(url!!, fileName, targetFile)
                     if (partialOk) {
@@ -3474,12 +3474,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         } catch (_: Exception) {}
                         isPrecaching = false
                         Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
-                    } else {
-                        markPreCacheFailed(fileName, episode)
-                        isPrecaching = false
-                        Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+                        return@launch
                     }
-                    return@launch
+                    // A 失败：删除 .tmp 与半成品，回退到下方原有整档下载
+                    try { File(targetFile.parentFile, "$fileName.tmp").delete() } catch (_: Exception) {}
+                    try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败，清理半成品后回退整档下载 file=$fileName")
                 }
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 30000
