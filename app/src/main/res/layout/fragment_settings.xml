@@ -287,7 +287,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="未测试：点上方按钮会按当前缓存方式准备目标，并用主播放器试播 5 分钟，结束自动回到原节目与原位置"
+                android:text="未测试：点按钮按当前缓存方式准备目标并试播 5 分钟，结束自动回到原节目与原位置；长按按钮 = 强制删除目标缓存并重新下载（验证 A 下载链路）"
                 android:textColor="?attr/appTextSecondary"
                 android:textSize="12sp" />
             <View

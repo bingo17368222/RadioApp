@@ -110,6 +110,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         const val BROADCAST_DELAY_TEST_STATUS = "com.radio.app.DELAY_TEST_STATUS"
         const val EXTRA_DELAY_TEST_STAGE = "delay_test_stage"
         const val EXTRA_DELAY_TEST_MESSAGE = "delay_test_message"
+        // v3.2.102: 测试按钮长按 = 强制删除目标缓存并重新走一次 A 下载
+        const val EXTRA_DELAY_TEST_FORCE = "delay_test_force_redownload"
 
         val pcmPregenCancelFlags: MutableMap<String, Boolean> = ConcurrentHashMap()
 
@@ -306,6 +308,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private var delayTestLastPosMs = -1L
     private var delayTestLastPosChangeAt = 0L
     private var delayTestLastLoggedSec = -1
+    // v3.2.102: 测试期间用户 seek（快进/快退）追踪——SEEK 日志与判定排除 seek 跳变
+    private var delayTestPrevPosMs = -1L
+    private var delayTestCumSeekMs = 0L
+    private var delayTestSeekCount = 0
+    // v3.2.102: 缓存来源与结论
+    private var delayTestDownloadedBytes = 0L
+    private var delayTestReusedPartial = false
+    private var delayTestReusedBytes = 0L
     private var delayTestTickRunnable: Runnable? = null
     private val delayTestHandler = Handler(Looper.getMainLooper())
     private var bufferPercent = 0
@@ -6698,7 +6708,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     seekToSec(sec)
                 }
                 // v3.2.101: 设置页「立即测试延播」/「停止延播测试」
-                ACTION_DELAY_TEST -> startDelayPlayTest()
+                // v3.2.102: 长按按钮 = 强制删除目标缓存并重新下载（验证 A 下载链路）
+                ACTION_DELAY_TEST -> startDelayPlayTest(intent.getBooleanExtra(EXTRA_DELAY_TEST_FORCE, false))
                 ACTION_DELAY_TEST_STOP -> stopDelayPlayTest()
             }
         }
@@ -10007,17 +10018,38 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) {}
     }
 
-    /** v3.2.101: A 方案可用性结论，日志里直接可读。 */
+    /** v3.2.101: A 方案可用性结论，日志里直接可读。v3.2.102: 复用 A 半档缓存也给出结论。 */
     private fun delayTestAVerdict(playbackOk: Boolean): String {
         return when {
-            delayTestPartialOk && playbackOk -> "A方案=可用（部分缓存已生成且连续播放正常）"
-            delayTestPartialOk -> "A方案=不可用（部分缓存已生成但播放失败/异常）"
-            delayTestPartialFailed -> "A方案=不可用（部分下载失败，本次已回退整档）"
-            else -> "A方案=未测试（D 整档模式或复用已有缓存）"
+            delayTestPartialOk && playbackOk ->
+                "A方案=可用（A 下载 ${delayTestDownloadedBytes} 字节后播放正常）"
+            delayTestPartialOk ->
+                "A方案=不可用（A 下载 ${delayTestDownloadedBytes} 字节后播放失败/异常）"
+            delayTestPartialFailed ->
+                "A方案=不可用（A 部分下载失败，本次已回退整档）"
+            delayTestReusedPartial && playbackOk ->
+                "A方案=可用（复用 A 半档缓存，未验证下载链路，文件 ${delayTestReusedBytes} 字节，播放正常）"
+            delayTestReusedPartial ->
+                "A方案=不可用（复用 A 半档缓存但播放失败/异常，文件 ${delayTestReusedBytes} 字节）"
+            else ->
+                "A方案=未测试（D 整档模式或复用整档缓存）"
         }
     }
 
-    private fun startDelayPlayTest() {
+    /**
+     * v3.2.102: 判断复用的缓存是否"体积明显小于整档"的 A 半档缓存。
+     * 电台音频约 64kbps（≈8KB/s），用整档估算的 30% 作阈值；拿不到时长时退回 20MB 阈值。
+     */
+    private fun isLikelyDelayPartialCache(ep: Episode, sizeBytes: Long): Boolean {
+        val durSec = try { getExpectedAudioDurationMs(ep) / 1000 } catch (_: Exception) { 0L }
+        if (durSec > 0) {
+            val expectedFullBytes = durSec * 8000L
+            return sizeBytes < expectedFullBytes * 0.3
+        }
+        return sizeBytes < 20L * 1024 * 1024
+    }
+
+    private fun startDelayPlayTest(forceRedownload: Boolean = false) {
         if (delayTestActive) {
             writeDelayTestLog("START-IGNORED: 已有延播测试在进行中")
             broadcastDelayTestStatus("playing", "延播测试已在进行中，可再次点击按钮停止")
@@ -10048,9 +10080,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         delayTestFile = null
         delayTestTargetId = null
         delayTestTargetTitle = null
+        delayTestPrevPosMs = -1L
+        delayTestCumSeekMs = 0L
+        delayTestSeekCount = 0
+        delayTestDownloadedBytes = 0L
+        delayTestReusedPartial = false
+        delayTestReusedBytes = 0L
         val mode = settings.delayPlayDownloadMode
         writeDelayTestLog("START: 方式=${if (mode == "partial") "A 部分下载" else "D 整档下载"}, " +
-                "测试前节目=${before.title}(${before.id}), 测试前位置=${delayTestBeforePosition / 1000}s, 测试前是否播放中=$delayTestBeforeWasPlaying")
+                "强制重下=$forceRedownload, 测试前节目=${before.title}(${before.id}), " +
+                "测试前位置=${delayTestBeforePosition / 1000}s, 测试前是否播放中=$delayTestBeforeWasPlaying")
         broadcastDelayTestStatus("preparing", "正在定位当前节目之后的「喜欢→不喜欢」切换点…")
         serviceScope.launch(Dispatchers.IO) {
             val target: Episode? = try {
@@ -10077,9 +10116,19 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 val fileName = extractCacheFileName(target.audioUrl)
                 val f = File(dir, fileName)
                 var reused = false
+                if (forceRedownload) {
+                    val oldSize = if (f.exists()) f.length() else -1L
+                    var deleted = false
+                    try { deleted = !f.exists() || f.delete() } catch (_: Exception) {}
+                    try { File(dir, "$fileName.tmp").delete() } catch (_: Exception) {}
+                    writeDelayTestLog("CACHE: 强制重下，已删除旧缓存 file=$fileName, oldSize=${if (oldSize >= 0) "$oldSize 字节" else "不存在"}, deleted=$deleted")
+                }
                 if (f.exists() && f.length() > 1024) {
                     reused = true
-                    writeDelayTestLog("CACHE: 复用已有缓存 file=$fileName, size=${f.length()} 字节")
+                    val reusedSize = f.length()
+                    delayTestReusedBytes = reusedSize
+                    delayTestReusedPartial = isLikelyDelayPartialCache(target, reusedSize)
+                    writeDelayTestLog("CACHE: 复用已有缓存 file=$fileName, size=$reusedSize 字节, 判定=${if (delayTestReusedPartial) "A 半档缓存(体积明显小于整档)" else "整档缓存"}")
                 } else {
                     broadcastDelayTestStatus("downloading", "测试目标：${target.title}\n正在下载缓存（${if (mode == "partial") "A 部分下载" else "D 整档"}）…")
                     var ok = false
@@ -10096,10 +10145,21 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                     if (!ok) ok = downloadFullForDelayTest(target.audioUrl, f)
                     if (!ok) throw java.io.IOException("缓存下载失败（A/D 均未成功）")
+                    if (delayTestPartialOk) delayTestDownloadedBytes = f.length()
                 }
                 val size = f.length()
                 writeDelayTestLog("CACHE READY: file=$fileName, size=$size 字节, 复用=$reused, " +
-                        "A下载=${if (reused) "未执行(已有缓存)" else if (delayTestPartialOk) "成功" else if (delayTestPartialFailed) "失败已回退整档" else "未使用(D 模式)"}")
+                        "A下载=${when {
+                            reused -> "未执行(已有缓存)"
+                            delayTestPartialOk -> "成功，字节数=$size"
+                            delayTestPartialFailed -> "失败已回退整档"
+                            else -> "未使用(D 模式)"
+                        }}, 来源=${when {
+                            delayTestPartialOk -> "A 下载(本次)"
+                            reused && delayTestReusedPartial -> "复用 A 半档缓存"
+                            reused -> "复用整档缓存"
+                            else -> "D 整档下载(本次)"
+                        }}")
                 Handler(Looper.getMainLooper()).post { beginDelayTestPlayback(target, f, size) }
             } catch (e: Exception) {
                 writeDelayTestLog("FAIL: 缓存准备异常 ${e.javaClass.simpleName}: ${e.message}")
@@ -10116,6 +10176,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         delayPlayEpisodeId = target.id
         delayPlayCacheFileName = file.name
         markDelayPlayCacheFile(file.name)
+        // v3.2.102: 播放开始才起算实际耗时，seek 基准清零（下载耗时不计入播放一致性判定）
+        delayTestStartAtMs = System.currentTimeMillis()
+        delayTestPrevPosMs = -1L
+        delayTestCumSeekMs = 0L
+        delayTestSeekCount = 0
+        delayTestLastPosMs = -1L
+        delayTestLastPosChangeAt = System.currentTimeMillis()
         val sizeMb = String.format(Locale.US, "%.1f", size / 1024.0 / 1024.0)
         writeDelayTestLog("PLAY START: target=${target.title}(${target.id}), file=${file.name}, " +
                 "size=$size 字节(${sizeMb}MB), 从 0 开始播放, 上限 300s, 不写进度/不进历史/不改播放计划")
@@ -10162,20 +10229,47 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val rawPos = try { getCurrentPosition() } catch (_: Exception) { 0L }
         val pos = rawPos.coerceAtLeast(0L)
         val sec = (pos / 1000).toInt()
-        if (pos > delayTestLastPosMs + 500) {
+        // v3.2.102: 捕获测试播放中的用户 seek（快进/快退），1 秒一次的采样下正常推进 ≤2s，
+        // 位置变化超过 +5s / -3s 即视为一次 seek；写 SEEK 日志并把跳变量累计进 seek 偏移，
+        // 后续停滞判定与"位置/实际耗时一致性"判定都按 (实际耗时 + seek 偏移) 对齐，避免误判。
+        val prevPos = delayTestPrevPosMs
+        delayTestPrevPosMs = pos
+        if (prevPos >= 0) {
+            val deltaMs = pos - prevPos
+            if (deltaMs > 5000 || deltaMs < -3000) {
+                delayTestCumSeekMs += deltaMs
+                delayTestSeekCount++
+                delayTestLastPosChangeAt = now
+                writeDelayTestLog("SEEK: from=${prevPos / 1000}s to=${pos / 1000}s, 跳变=${deltaMs / 1000}s, " +
+                        "累计seek=${delayTestCumSeekMs / 1000}s, 次数=$delayTestSeekCount")
+            }
+        }
+        if (kotlin.math.abs(pos - delayTestLastPosMs) > 500) {
             delayTestLastPosMs = pos
             delayTestLastPosChangeAt = now
         }
         val sinceChangeSec = (now - delayTestLastPosChangeAt) / 1000
         val elapsedSec = ((now - delayTestStartAtMs) / 1000).toInt()
+        // v3.2.102: 一致性判定（已扣除 seek 偏移）：位置推进明显快于真实播放 → 停播判定为异常
+        val expectedPosMs = (now - delayTestStartAtMs) + delayTestCumSeekMs
+        val posAheadSec = (pos - expectedPosMs) / 1000
+        if (posAheadSec > 60) {
+            writeDelayTestLog("FAIL: 位置与实际耗时不一致（pos=${sec}s 比 实际+seek 快 ${posAheadSec}s，" +
+                    "seek次数=$delayTestSeekCount, 累计seek=${delayTestCumSeekMs / 1000}s），排除 seek 后仍异常, " +
+                    delayTestAVerdict(false))
+            finishDelayPlayTest("位置与实际耗时不一致", "pos=${sec}s 快于 实际+seek ${posAheadSec}s", true)
+            return
+        }
         if (sec != delayTestLastLoggedSec && (sec % 10 == 0 || elapsedSec % 15 == 0)) {
             delayTestLastLoggedSec = sec
             writeDelayTestLog("PROGRESS: pos=${sec}s/300s, 实际耗时=${elapsedSec}s, file=${delayTestFile?.name}, size=${delayTestFile?.length() ?: 0} 字节")
         }
         val sizeMb = String.format(Locale.US, "%.1f", (delayTestFile?.length() ?: 0L) / 1024.0 / 1024.0)
-        broadcastDelayTestStatus("playing", "正在测试：${delayTestTargetTitle}\n播放 ${sec}s / 300s，文件 ${sizeMb}MB")
+        broadcastDelayTestStatus("playing", "正在测试：${delayTestTargetTitle}\n播放 ${sec}s / 300s，文件 ${sizeMb}MB" +
+                if (delayTestSeekCount > 0) "，已快进/快退 ${delayTestSeekCount} 次" else "")
         if (sec >= 300 || elapsedSec >= 300) {
-            writeDelayTestLog("END: 原因=正常满5分钟, pos=${sec}s, 实际耗时=${elapsedSec}s, " + delayTestAVerdict(true))
+            writeDelayTestLog("END: 原因=正常满5分钟, pos=${sec}s, 实际耗时=${elapsedSec}s, " +
+                    "seek次数=$delayTestSeekCount, 累计seek=${delayTestCumSeekMs / 1000}s, " + delayTestAVerdict(true))
             finishDelayPlayTest("正常满5分钟", "播放到 ${sec}s", false)
             return
         }

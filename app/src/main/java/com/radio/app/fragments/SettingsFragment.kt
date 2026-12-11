@@ -262,6 +262,21 @@ class SettingsFragment : Fragment() {
                 binding.tvDelayTestStatus.text = "启动失败：${e.message}"
             }
         }
+        // v3.2.102: 长按「立即测试延播」= 强制删除目标缓存并重新走一次 A 下载（验证下载链路）
+        binding.btnDelayTest.setOnLongClickListener {
+            try {
+                val intent = Intent(requireContext(), RadioPlaybackService::class.java).apply {
+                    action = RadioPlaybackService.ACTION_DELAY_TEST
+                    putExtra(RadioPlaybackService.EXTRA_DELAY_TEST_FORCE, true)
+                }
+                requireContext().startService(intent)
+                binding.tvDelayTestStatus.text = "强制重下：正在删除目标缓存并重新下载…"
+                Toast.makeText(requireContext(), "强制重下测试已启动", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                binding.tvDelayTestStatus.text = "启动失败：${e.message}"
+            }
+            true
+        }
         binding.switchAutoDownload.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             settings.autoDownload = isChecked
