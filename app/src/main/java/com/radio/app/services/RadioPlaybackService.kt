@@ -1728,6 +1728,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         cachedNames: Set<String>
     ): Pair<Episode?, Int> {
         val settings = AppSettings.getInstance(this)
+        // v3.2.93: 延播 5 分钟专用缓存——作为预缓存目标之一提前下载。
+        // "时间上紧邻的下一档不喜欢节目"在下方常规扫描里会被 disliked 跳过，
+        // 这里单独前置为预缓存目标：提前下载并打 delay_play_cache 标记，5 分钟播完即删。
+        var delayPlayTarget: Episode? = null
+        var delayPlayTargetFile: String? = null
+        if (settings.delayPlayNext5Min && !delayPlayActive) {
+            val dt = findNextAdjacentEpisode()
+            if (dt != null && isDelayPlayCandidate(dt, settings)) {
+                val fname = extractCacheFileName(dt.audioUrl)
+                if (fname.isNotBlank() && fname !in cachedNames && !isPreCacheFailedNow(fname)) {
+                    delayPlayTarget = dt
+                    delayPlayTargetFile = fname
+                    writePreCacheLog("findPreCacheTarget: DELAY-PLAY 目标 ep=${dt.id}, file=$fname（预缓存提前下载，标记延播专用）")
+                }
+            }
+        }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
         val recentDateRange = getRecentDateRange()
         var futureCachedCount = 0
@@ -1793,6 +1809,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             if (neededCount >= targetCount) break
         }
         writePreCacheLog("findPreCacheTarget: neededCount=$neededCount, futureCachedCount=$futureCachedCount, targetCount=$targetCount, skipped(disliked=$skipDisliked, noPreprocess=$skipNoPreprocess, invalidUrl=$skipInvalidUrl, failed=$skipFailed)")
+        // v3.2.93: 延播专用缓存目标优先于普通预缓存目标返回
+        val delayTargetChosen = delayPlayTarget
+        if (delayTargetChosen != null) {
+            markDelayPlayCacheFile(delayPlayTargetFile)
+            writePreCacheLog("findPreCacheTarget: 选择延播专用缓存目标 ep=${delayTargetChosen.id}, file=$delayPlayTargetFile（优先下载）")
+            return delayTargetChosen to futureCachedCount
+        }
         return nextToDownload to futureCachedCount
     }
 
@@ -1987,21 +2010,6 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         writeServiceLog("notification", "triggerPreCache: preCacheList episodes: ${preCacheList.map { "${it.id}:${it.title}[${it.broadcastAt?.take(10) ?: "?"}]" }}")
         writeServiceLog("notification", "triggerPreCache: currentEp id=${currentEp.id}, title=${currentEp.title}, date=${currentEp.broadcastAt?.take(10) ?: "?"}")
 
-        // v3.2.93: 延播 5 分钟专用缓存优先下载——"时间上紧邻的下一档不喜欢节目"常规预缓存会跳过，
-        // 这里单独提前下载并标记为延播专用缓存（5 分钟播完即删），保证节目播完能立刻接上。
-        if (settings.delayPlayNext5Min && !delayPlayActive) {
-            val delayTarget = findNextAdjacentEpisode()
-            if (isDelayPlayCandidate(delayTarget, settings)) {
-                val delayFile = extractCacheFileName(delayTarget!!.audioUrl)
-                if (delayFile.isNotBlank() && delayFile !in cachedNames && !isPreCacheFailedNow(delayFile)) {
-                    markDelayPlayCacheFile(delayFile)
-                    writePreCacheLog("triggerPreCache: 优先下载延播专用缓存 ep=${delayTarget!!.id}, file=$delayFile")
-                    downloadPreCacheEpisode(delayTarget!!)
-                    return
-                }
-            }
-        }
-
         // v3.0.5-fix: 按顺序填充当前节目之后前 targetCount 个有效节目中的空缺，
         // 避免因为更后面已有足够缓存而过早停止，导致中间的节目（如周四/周五）被跳过。
         var targetResult = findPreCacheTarget(preCacheList, currentIdx, targetCount, cachedNames)
@@ -2010,6 +2018,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
         writeServiceLog("notification", "triggerPreCache: START isPrecaching=$isPrecaching targetCount=$targetCount, futureCachedCount=$futureCachedCount, nextToDownload=${nextToDownload?.id}")
         Log.d(TAG, "Pre-cache: futureCached=$futureCachedCount, target=$targetCount")
+
+        // v3.2.93: 延播专用缓存目标是预缓存目标的一部分，但不受普通预缓存名额限制——
+        // 即使普通名额已满，也要把它提前下载完并保留 delay_play_cache 标记。
+        val delayPlayChosen = nextToDownload != null &&
+            isDelayPlayCacheFile(extractCacheFileName(nextToDownload!!.audioUrl))
+        if (delayPlayChosen) {
+            writePreCacheLog("triggerPreCache: 下载延播专用缓存 ep=${nextToDownload!!.id}, file=${extractCacheFileName(nextToDownload!!.audioUrl)}")
+            downloadPreCacheEpisode(nextToDownload!!)
+            return
+        }
 
         if (futureCachedCount >= targetCount) {
             Log.d(TAG, "Pre-cache: target reached ($futureCachedCount >= $targetCount)")
