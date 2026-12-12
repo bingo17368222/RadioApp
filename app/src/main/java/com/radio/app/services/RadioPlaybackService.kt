@@ -2077,6 +2077,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
         if (settings.wifiOnlyPreCache && !NetworkUtils.isWifiConnected(this)) {
             Log.d(TAG, "Pre-cache: skipped (WiFi only)")
+            // v3.2.109: 延播专用缓存同样受"只在 WiFi 下载"限制（本函数是唯一预缓存入口），
+            // 非 WiFi 时整轮跳过（含部分下载与整档），网络变化后下一轮再试。
+            writePreCacheLog("PRECACHE: 非 WiFi 且已开启「只在 WiFi 下载」，本轮跳过（含延播专用缓存：部分下载/整档均不下），等网络变化后重试")
             return
         }
 
@@ -10238,6 +10241,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (before == null) {
             writeDelayTestLog("START-REFUSED: 当前没有播放中的节目")
             broadcastDelayTestStatus("error", "当前没有播放中的节目，请先播放一个节目再测试")
+            return
+        }
+        // v3.2.109: 与预缓存同规则——开启"只在 WiFi 下载"时，非 WiFi 不硬下测试缓存，只提示
+        if (settings.wifiOnlyPreCache && !NetworkUtils.isWifiConnected(this)) {
+            writeDelayTestLog("START-REFUSED: 非 WiFi 且已开启「只在 WiFi 下载」，未下载延播缓存（部分下载/整档均不下）")
+            broadcastDelayTestStatus("error", "当前不是 WiFi 网络，已开启「只在 WiFi 下载」：未下载延播缓存。请连上 WiFi 后再测，或临时关闭该开关")
             return
         }
         delayTestActive = true
