@@ -1444,9 +1444,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (isLive) return
         val url = currentStreamUrl
         // v3.2.93: 延播节目照常下载缓存，并标记为延播专用（5 分钟播完即删）
+        // v3.2.107: 只有半档才算延播专用；已有普通整档缓存不标记、播完不删除
         if (delayPlayActive && url.isNotBlank()) {
-            delayPlayCacheFileName = extractCacheFileName(url)
-            markDelayPlayCacheFile(delayPlayCacheFileName)
+            val delayName = extractCacheFileName(url)
+            if (isDelayPlayPartialCacheForEpisode(currentEpisode, delayName)) {
+                delayPlayCacheFileName = delayName
+                markDelayPlayCacheFile(delayName)
+            } else {
+                writeNotifDetailLog("delayPlay: $delayName 已是普通整档缓存，不标记延播缓存、播完不删除")
+            }
         }
         if (url.isBlank() || !url.startsWith("http")) return
         if (downloadActive.get()) return  // 已有下载任务进行中
@@ -1526,6 +1532,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 downloadDoneBytes = downloadTotalBytes.coerceAtLeast(totalRead)
                 sendCacheUpdateBroadcast(totalRead, targetFile.absolutePath)
                 Log.d(TAG, "Download complete: ${targetFile.absolutePath} (${totalRead} bytes)")
+                // v3.2.107: 边下边播写出的是完整文件，同名 5 分钟半档标记应改判为整档
+                clearPartialMarkAfterFullDownload(fileName, "background-download")
                 // Save cache file -> episode mapping for dislike filtering
                 try {
                     val ep = currentEpisode
@@ -1669,6 +1677,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val elapsedMs = System.currentTimeMillis() - downloadStartTime
             Log.i(TAG, "downloadAudioFile: downloaded ${targetFile.length()} bytes to ${targetFile.name} in ${elapsedMs}ms")
             writePreCacheLog("downloadAudioFile: success, file=${targetFile.name}, size=${targetFile.length()}, elapsed=${elapsedMs}ms")
+            // v3.2.107: 完整文件写入成功，同名 5 分钟半档标记改判为整档
+            clearPartialMarkAfterFullDownload(targetFile.name, "downloadAudioFile")
             return true
         } catch (e: Exception) {
             val elapsedMs = System.currentTimeMillis() - downloadStartTime
@@ -3694,6 +3704,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     precacheCompletedFileNames.add(fileName)
                 }
                 writeServiceLog("notification", "downloadPreCacheEpisode: SUCCESS, file=$fileName, count=$precacheCompletedCount")
+                // v3.2.107: 整档文件已覆盖同名 5 分钟半档 → 移除延播半档标记，节目单改显"已缓存"
+                clearPartialMarkAfterFullDownload(fileName, "precache")
                 // v3.2.99: 延播目标整档下载完成（D 整档，或 A 部分下载失败回退的整档）——
                 // 打延播专用标记并记入整档延播缓存集合，该档按普通缓存计入名额。
                 if (delayKind != DelayCacheKind.NONE) {
@@ -9840,7 +9852,31 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) { false }
     }
 
-    // v3.2.99: 整档延播缓存集合（key=full_files）。记录 D 整档下载与 A 失败回退整档成功的文件，
+    /** v3.2.107: 现有缓存是否为"只下前 5 分钟"的半档（已打标，或体积明显小于整档；无文件视为半档）。 */
+    private fun isDelayPlayPartialCacheForEpisode(ep: Episode?, fileName: String?): Boolean {
+        if (fileName.isNullOrBlank()) return false
+        if (isDelayPlayCacheFile(fileName)) return true
+        val f = try {
+            java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(this), fileName)
+        } catch (_: Exception) { return true }
+        if (!f.exists() || f.length() <= 1024) return true
+        val durSec = try { if (ep != null) getExpectedAudioDurationMs(ep) / 1000 else 0L } catch (_: Exception) { 0L }
+        return if (durSec > 0) f.length() < durSec * 8000L * 0.3 else f.length() < 20L * 1024 * 1024
+    }
+
+    /**
+     * v3.2.107: 整档文件写入完成后，把同名的 5 分钟半档标记改判为整档。
+     * 普通整档只从 files 移除，不写入 full_files（full_files 仅用于延播整档名额统计）。
+     */
+    private fun clearPartialMarkAfterFullDownload(fileName: String, source: String) {
+        if (!isDelayPlayCacheFile(fileName)) return
+        unmarkDelayPlayCacheFile(fileName)
+        writeServiceLog("notification", "cache: 整档下载完成，$fileName 由 5 分钟半档改判为整档（$source），节目单改显已缓存")
+        writePreCacheLog("CACHE: 整档覆盖半档 file=$fileName, source=$source, 已移除 5 分钟标记（普通整档不写入整档延播集合）")
+        sendCacheStateChangedBroadcast()
+    }
+
+    // v3.2.99: 整档延播缓存集合（key=full_files）。
     // 用于把这些大文件按普通预缓存名额统计，避免"延播免名额"导致整档无限下载。
     private fun markDelayPlayFullCacheFile(fileName: String?) {
         if (fileName.isNullOrBlank()) return
@@ -9882,6 +9918,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     /** v3.2.93: 删除延播专用缓存文件（5 分钟播完调用）。 */
     private fun releaseDelayPlayCache() {
         val fname = delayPlayCacheFileName ?: return
+        // v3.2.107: 只删除登记在 delay_play_cache.files 的延播专用缓存；
+        // 复用的普通整档缓存必须保留，仅清定时器与标记（原先会无条件删除整个整档文件）。
+        if (!isDelayPlayCacheFile(fname)) {
+            writeServiceLog("notification", "delayPlay: $fname 不是延播专用缓存（普通整档），保留文件不删除，仅清理延播状态")
+            writeNotifDetailLog("delayPlay: 释放延播缓存跳过删除（非延播专用）$fname")
+            unmarkDelayPlayFullCacheFile(fname)
+            delayPlayCacheFileName = null
+            sendCacheStateChangedBroadcast()
+            return
+        }
         try {
             val f = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(this), fname)
             if (f.exists() && f.delete()) {
@@ -10046,9 +10092,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
         val target = ep!!
         delayPlayEpisodeId = target.id
-        delayPlayCacheFileName = try { extractCacheFileName(target.audioUrl) } catch (_: Exception) { null }
-        markDelayPlayCacheFile(delayPlayCacheFileName)
-        writeNotifDetailLog("delayPlay: 接不喜欢节目 ${target.title} (${target.id}) 播前 5 分钟（不进入播放计划，缓存=${delayPlayCacheFileName} 播完即删）")
+        val delayName = try { extractCacheFileName(target.audioUrl) } catch (_: Exception) { null }
+        // v3.2.107: 只有半档才登记为延播专用缓存；已有普通整档缓存直接复用、播完不删除
+        if (isDelayPlayPartialCacheForEpisode(target, delayName)) {
+            delayPlayCacheFileName = delayName
+            markDelayPlayCacheFile(delayName)
+        } else {
+            delayPlayCacheFileName = null
+            writeNotifDetailLog("delayPlay: ${target.title}(${target.id}) 复用普通整档缓存 $delayName，播完不删除")
+        }
+        writeNotifDetailLog("delayPlay: 接不喜欢节目 ${target.title} (${target.id}) 播前 5 分钟（不进入播放计划，缓存=${delayPlayCacheFileName ?: "普通整档(保留)"}）")
         writeServiceLog("notification", "delayPlay: ${target.title} (${target.id}) 前5分钟开始")
         // 从头播放（显式 0 位置，不沿用旧进度）；playEpisode 保留延播状态并跳过播放计划重建
         playEpisode(target, false, 0L, trustExplicitStartPos = true, delayPlay = true)
