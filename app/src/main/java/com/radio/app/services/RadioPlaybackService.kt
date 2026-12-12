@@ -1837,8 +1837,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.100: 延播专用缓存候选口径再收窄——只准备"播放顺序上 喜欢→不喜欢 切换点"上的那一档 disliked，
         // 即某档喜欢节目之后紧接的第一个不喜欢节目（典型：早间节目之后那一档、晚间节目之后那一档）。
         // 连续多个 disliked 只有第一个算切换点，后面即使 disliked 也不准备；
-        // 当天首档 disliked（前面没有节目）不备。每轮准备一个切换点，完成后链式推进到下一个切换点。
-        // 判定落在预缓存流程内（不是在播放时才下载）。
+        // 当天首档 disliked（前面没有节目）不备。判定落在预缓存流程内（不是在播放时才下载）。
+        // v3.2.108: 节奏收紧——每轮最多准备一个延播缓存，只取"当前播放位置之后第一个切换点"；
+        // 且要求该切换点的前档（喜欢节目）已缓存，否则本轮跳过，不往后跳着备、不因免名额无限提前下。
         val delayPlayEnabled = settings.delayPlayNext5Min && !delayPlayActive
         val delayPartialMode = settings.delayPlayDownloadMode != "full"
         var delayTarget: Episode? = null
@@ -1849,6 +1850,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         var delayFirstOfDaySkipped = 0
         var delayAlreadyCached = 0
         var delayFailedSkipped = 0
+        var delayPrevNotCached = 0
         val delaySwitchDesc = mutableListOf<String>()
         val delayRemaining = mutableListOf<String>()
         if (delayPlayEnabled) {
@@ -1894,13 +1896,30 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     delayRemaining.add("${ep.title}(${ep.id})[下载失败黑名单]")
                     continue
                 }
-                if (delayTarget == null) {
-                    delayTarget = ep
-                    delayTargetFile = f
-                    delayTargetOrdinal = delaySwitchCount
-                } else {
-                    delayRemaining.add("${ep.title}(${ep.id})")
+                // v3.2.108: 本轮最多准备一个延播缓存，只认"当前播放位置之后第一个切换点"；
+                // 其余切换点只记录、不提前备（等播放位置推进后再算），不统计为待下。
+                if (delaySwitchCount > 1) {
+                    delayRemaining.add("${ep.title}(${ep.id})[非首个切换点, 等到点再备]")
+                    continue
                 }
+                // 前置条件：前档（喜欢节目）已缓存，才给这一档 disliked 准备 5 分钟缓存
+                val prevFile = if (prev != null) extractCacheFileName(prev.audioUrl) else ""
+                val prevCached = try {
+                    prevFile.isNotBlank() && java.io.File(
+                        com.radio.app.RadioApplication.getEpisodesCacheDir(this), prevFile
+                    ).let { it.exists() && it.length() > 1024 }
+                } catch (_: Exception) { false }
+                if (!prevCached) {
+                    delayPrevNotCached++
+                    delayRemaining.add("${ep.title}(${ep.id})[前档未缓存, 本轮跳过]")
+                    writePreCacheLog("DELAY-PLAY: 本轮跳过——首个切换点前档未缓存: " +
+                            "前档=${prev?.title ?: "无"}(${prev?.id ?: "-"}), 前档file=${prevFile.ifBlank { "无" }}, " +
+                            "目标=${ep.title}(${ep.id}); 不提前备、不往后跳着备")
+                    continue
+                }
+                delayTarget = ep
+                delayTargetFile = f
+                delayTargetOrdinal = delaySwitchCount
             }
         }
         // v3.1.59: 优先处理近期节目，非近期节目也会被扫描（两遍扫描策略）
@@ -1989,12 +2008,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val remainingDesc = if (delayRemaining.isEmpty()) "无" else
                 delayRemaining.take(10).joinToString(" | ") + (if (delayRemaining.size > 10) " 等共${delayRemaining.size}个" else "")
             writePreCacheLog("DELAY-PLAY: 切换点总数=$delaySwitchCount, 已备(已缓存/已打标)=$delayAlreadyCached, " +
-                    "本轮准备第${if (delayTarget != null) delayTargetOrdinal else 0}个, 剩余未备=${delayRemaining.size}个: $remainingDesc")
+                    "本轮准备第${if (delayTarget != null) delayTargetOrdinal else 0}个, 前档未缓存跳过=$delayPrevNotCached, " +
+                    "其余切换点仅记录、不提前备(不计入待下)=${delayRemaining.size}个: $remainingDesc")
             writePreCacheLog("DELAY-PLAY: 名额口径——普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
             val dt = delayTarget
             val df = delayTargetFile ?: ""
             if (dt == null || df.isBlank()) {
-                writePreCacheLog("DELAY-PLAY: 切换点均已缓存或不可用，本轮无需准备延播缓存")
+                if (delayPrevNotCached > 0) {
+                    writePreCacheLog("DELAY-PLAY: 本轮因首个切换点前档未缓存而跳过（前档未缓存=$delayPrevNotCached），不提前备")
+                } else {
+                    writePreCacheLog("DELAY-PLAY: 首个切换点已缓存或不可用，本轮无需准备延播缓存（不发散到更远切换点）")
+                }
             } else if (delayPartialMode) {
                 writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, " +
                         "切换点序号=${delayTargetOrdinal}/$delaySwitchCount, 只下前5分钟, 播完即删")

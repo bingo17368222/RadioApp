@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.107 安装</title>
+<title>RadioApp v3.2.108 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,13 +95,13 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.107</div>
+  <div class="version">v3.2.108</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.107</h3>
+    <h3>更新内容 v3.2.108</h3>
     <ul>
-      <li>整档下载完成后自动清除同名「5 分钟半档」标记，节目单从「缓存 5 分钟」改显「已缓存」</li>
-      <li>修复延播复用普通整档缓存时，5 分钟播完会把整档文件误删的问题：现在只删延播专用缓存</li>
-      <li>不影响普通整档缓存与正式连播逻辑</li>
+      <li>延播缓存节奏收紧：每轮预缓存最多准备一个，只取当前播放位置之后第一个「喜欢→不喜欢」切换点</li>
+      <li>新增前置条件：只有前档喜欢节目已缓存，才给这一档不喜欢节目准备 5 分钟缓存；前档未缓存则本轮跳过，不往后跳着备</li>
+      <li>日志新增前档未缓存跳过项与「其余切换点仅记录、不计入待下」，普通预缓存与名额规则不变</li>
     </ul>
   </div>
   <div class="changelog">
@@ -114,7 +114,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.107.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.108.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
