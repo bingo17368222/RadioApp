@@ -1751,6 +1751,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      */
     private fun cleanupPrecacheAudioCache() {
         try {
+            // v3.2.110: 顺带清理"已过期"的延播 5 分钟半档缓存（与容量清理同一次执行；
+            // 放在早退判断之前，容量未超限时同样会清理，且不改动容量上限逻辑）。
+            cleanupExpiredDelayPlayCaches()
             val settings = AppSettings.getInstance(this)
             val maxBytes = (settings.precacheCacheMaxSizeGb * 1024L * 1024L * 1024L).toLong()
             if (maxBytes <= 0) return
@@ -1779,6 +1782,103 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 Log.d(TAG, "Pre-cache: cleanupPrecacheAudioCache deleted $deletedCount files")
             }
         } catch (_: Exception) {}
+    }
+
+    /**
+     * v3.2.110: 清理"已过期"的延播 5 分钟半档缓存。
+     * 规则（用户确认口径）：只清理登记在 delay_play_cache.files 且不在 full_files 的半档，
+     * 从文件名解析节目日期（如 sijiache_20241213_1730_1930.mp4 → 20241213），
+     * 日期早于今天（Asia/Shanghai）即视为过期 → 删除文件并从 files 移除标记。
+     * 跳过：当前正在播放的文件、正在延播的文件、下一档延播目标文件、
+     * 10 分钟内刚写入的文件、整档延播缓存（full_files）、文件名无日期（解析失败）。
+     * 不涉及容量上限逻辑、不改播放释放逻辑。
+     */
+    private fun cleanupExpiredDelayPlayCaches() {
+        try {
+            val prefs = delayPlayCachePrefs()
+            val marked = prefs.getStringSet("files", emptySet())?.toMutableSet() ?: return
+            if (marked.isEmpty()) return
+            val markedCount = marked.size
+            val fullFiles = prefs.getStringSet("full_files", emptySet()) ?: emptySet<String>()
+            val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this@RadioPlaybackService)
+            val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+            val today = SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = tz }.format(Date())
+            val todayDash = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }.format(Date())
+            val currentFile = currentEpisode?.audioUrl?.let { extractCacheFileName(it) }
+            val activeDelayFile = delayPlayCacheFileName
+            // 下一档延播目标：只在确实需要判断时才解析（避免每轮都做一次节目单定位）
+            val nextDelayFile: String? by lazy {
+                try {
+                    val next = findNextAdjacentEpisode()
+                    val settings = AppSettings.getInstance(this@RadioPlaybackService)
+                    if (next != null && isDelayPlayCandidate(next, settings)) extractCacheFileName(next.audioUrl) else null
+                } catch (_: Exception) { null }
+            }
+            val now = System.currentTimeMillis()
+            var scanned = 0
+            var deleted = 0
+            var deletedBytes = 0L
+            var skipFull = 0
+            var skipCurrent = 0
+            var skipNextTarget = 0
+            var skipFresh = 0
+            var skipNoDate = 0
+            var skipNotExpired = 0
+            var skipMissing = 0
+            val deletedDesc = mutableListOf<String>()
+            val noDateDesc = mutableListOf<String>()
+            for (name in marked.toList()) {
+                val f = File(dir, name)
+                if (!f.exists()) { skipMissing++; continue }
+                scanned++
+                if (fullFiles.contains(name)) { skipFull++; continue }
+                if (name == currentFile || name == activeDelayFile) { skipCurrent++; continue }
+                if (name == nextDelayFile) { skipNextTarget++; continue }
+                if (now - f.lastModified() < 10 * 60 * 1000L) { skipFresh++; continue }
+                val date = parseCacheFileNameDate(name)
+                if (date == null) {
+                    skipNoDate++
+                    if (noDateDesc.size < 10) noDateDesc.add(name)
+                    continue
+                }
+                if (date >= today) { skipNotExpired++; continue }
+                val size = f.length()
+                if (f.delete()) {
+                    deleted++
+                    deletedBytes += size
+                    if (deletedDesc.size < 20) deletedDesc.add("$name[节目日期=$date]")
+                    marked.remove(name)
+                }
+            }
+            writePreCacheLog("DELAY-CLEAN: 日期依据=文件名内 8 位节目日期(yyyyMMdd) 与今天 $todayDash(Asia/Shanghai) 比较; " +
+                    "登记延播文件=$markedCount 个, 实际扫描=$scanned, 删除过期半档=$deleted 个(释放 ${deletedBytes / 1024 / 1024}MB), " +
+                    "跳过明细(当前播放/延播=$skipCurrent, 下一延播目标=$skipNextTarget, 10分钟内=$skipFresh, 整档=$skipFull, " +
+                    "日期解析失败=$skipNoDate, 未过期=$skipNotExpired, 文件不存在=$skipMissing)")
+            if (deletedDesc.isNotEmpty()) {
+                writePreCacheLog("DELAY-CLEAN: 已删除过期半档 ${deletedDesc.joinToString(" | ")}")
+            }
+            if (noDateDesc.isNotEmpty()) {
+                writePreCacheLog("DELAY-CLEAN: 日期解析失败(保留不删) ${noDateDesc.joinToString(" | ")}")
+            }
+            if (deleted > 0) {
+                prefs.edit().putStringSet("files", marked).apply()
+                writeServiceLog("notification", "DELAY-CLEAN: 已清理 $deleted 个过期延播半档缓存，释放 ${deletedBytes / 1024 / 1024}MB（今天=$todayDash）")
+                // 缓存已删除，通知节目单把"缓存 5 分钟"恢复为未缓存
+                sendCacheStateChangedBroadcast()
+            }
+        } catch (_: Exception) {}
+    }
+
+    /** v3.2.110: 从缓存文件名解析节目日期（yyyyMMdd），解析失败返回 null（调用方保留文件不删）。 */
+    private fun parseCacheFileNameDate(fileName: String): String? {
+        return try {
+            val m = Regex("(\\d{8})").find(fileName) ?: return null
+            val raw = m.groupValues[1]
+            val sdf = SimpleDateFormat("yyyyMMdd", Locale.US)
+            sdf.isLenient = false
+            sdf.parse(raw)
+            raw
+        } catch (_: Exception) { null }
     }
 
     /**
