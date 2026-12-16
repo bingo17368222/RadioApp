@@ -37,6 +37,7 @@ import com.radio.app.services.SubtitleGeneratorService
 import com.radio.app.models.AppSettings
 import com.radio.app.database.RadioDatabaseHelper
 import com.radio.app.utils.PreferenceManager
+import com.radio.app.utils.ProgramBoundaryDetector
 import com.radio.app.utils.PlayHistoryUtils
 import com.radio.app.whisper.MnnLlmBridge
 import com.radio.app.widgets.PhantomSafeImageButton
@@ -2057,11 +2058,18 @@ class PlayerActivity : AppCompatActivity() {
     private fun showSegmentMarkDialog(position: Int, segment: VoiceSegment) {
         // v3.2.77: 指纹去重key改为长按菜单项——有命中key时追加"复制指纹去重key"，
         // 点击复制完整key到剪贴板（列表行显示已退役）。
+        // v3.2.111: 追加三个小节目边界标注项（开头/结尾/完整小节目），不改动原有菜单行为。
         val hasHitKey = !segment.hitKey.isNullOrBlank()
         val options = if (hasHitKey) {
-            arrayOf("标记为干货", "标记为水货", "添加为水分指纹", "复制指纹去重key")
+            arrayOf(
+                "标记为干货", "标记为水货", "添加为水分指纹", "复制指纹去重key",
+                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目"
+            )
         } else {
-            arrayOf("标记为干货", "标记为水货", "添加为水分指纹")
+            arrayOf(
+                "标记为干货", "标记为水货", "添加为水分指纹",
+                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目"
+            )
         }
         // v3.2.73: 判水原因并入标题——setMessage 与 setItems 共存时菜单列表不显示
         // （v3.2.70 引入），现回归标题+菜单的原组合，判水原因仍随对话框展示。
@@ -2069,9 +2077,9 @@ class PlayerActivity : AppCompatActivity() {
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(markTitle)
             .setItems(options) { dialog, which ->
-                when (which) {
-                    0, 1 -> {
-                        val isDry = (which == 0)
+                when (val choice = options[which]) {
+                    "标记为干货", "标记为水货" -> {
+                        val isDry = (choice == "标记为干货")
                         // 更新该分段的 hasVoice 字段（干货=true，水货=false）
                         segment.isManuallyMarked = true
                         segment.hasVoice = isDry
@@ -2086,7 +2094,7 @@ class PlayerActivity : AppCompatActivity() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                    2 -> {
+                    "添加为水分指纹" -> {
                         // v3.0.4: 添加为水分指纹，先检查通知权限
                         val episodeId = currentEpisode?.id
                         if (episodeId.isNullOrBlank()) {
@@ -2100,7 +2108,7 @@ class PlayerActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    3 -> {
+                    "复制指纹去重key" -> {
                         // v3.2.77: 复制指纹去重key到剪贴板，可到指纹管理搜索定位试听
                         val key = segment.hitKey ?: ""
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -2108,11 +2116,106 @@ class PlayerActivity : AppCompatActivity() {
                         val simPart = if (segment.hitSim > 0) " 相似度${segment.hitSim}%" else ""
                         Toast.makeText(this, "去重key已复制${simPart}，可到指纹管理搜索试听", Toast.LENGTH_SHORT).show()
                     }
+                    "标记为小节目开头" -> addProgramBoundaryAnnotation(segment, "start", "menu_start")
+                    "标记为小节目结尾" -> addProgramBoundaryAnnotation(segment, "end", "menu_end")
+                    "标记为完整小节目" -> addProgramBoundaryAnnotation(segment, "both", "menu_full")
                 }
                 dialog.dismiss()
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /**
+     * v3.2.111: 记录一次小节目边界标注（片段列表长按菜单）。
+     * 片段列表当前不支持拖动手柄，边界直接取片段起点/终点（拖动能力接入后此处替换为拖动后的精确毫秒）。
+     * 标注时即时算一遍声学特征写入 feat_json，并在界面给一句反馈；同时按统一前缀写日志。
+     */
+    private fun addProgramBoundaryAnnotation(segment: VoiceSegment, anchor: String, src: String) {
+        val episode = currentEpisode
+        val episodeId = episode?.id
+        if (episodeId.isNullOrBlank()) {
+            Toast.makeText(this, "无法获取节目ID，未记录标注", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val startPt = segment.start
+        val endPt = segment.end
+        val head = ProgramBoundaryDetector.measureHead(
+            java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.pcm"),
+            episode?.duration ?: 0L,
+            java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.info")
+        )
+        Toast.makeText(this, "正在计算边界特征…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val pcmFile = java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.pcm")
+                val db = RadioDatabaseHelper.getInstance(this)
+                val fingerprintId = db.findFingerprintIdByDedupKey(segment.hitKey)
+                val programKey = buildProgramAnnotationKey(episode)
+                // 即时特征：起点端 + 完整小节目时再算终点端
+                val startFeat = ProgramBoundaryDetector.pointFeatures(pcmFile, startPt, head)
+                val endFeat = if (anchor == "both") ProgramBoundaryDetector.pointFeatures(pcmFile, endPt, head) else emptyMap()
+                val feat = linkedMapOf<String, String>()
+                for ((k, v) in startFeat) feat["start_$k"] = v
+                for ((k, v) in endFeat) feat["end_$k"] = v
+                val hasSeam = startFeat["hasSeam"] == "true" || endFeat["hasSeam"] == "true"
+                val conf = when {
+                    !hasSeam -> "低"
+                    anchor == "both" && startFeat["hasSeam"] == "true" && endFeat["hasSeam"] == "true" -> "高"
+                    else -> "中"
+                }
+                val featJson = ProgramBoundaryDetector.toJson(feat)
+                val annotation = com.radio.app.database.SegmentAnnotation(
+                    episodeId = episodeId,
+                    fingerprintId = fingerprintId,
+                    programKey = programKey,
+                    startMs = startPt,
+                    endMs = if (anchor == "start") null else endPt,
+                    anchor = anchor,
+                    src = src,
+                    featJson = featJson,
+                    conf = conf,
+                    createdAt = System.currentTimeMillis(),
+                    deleted = false
+                )
+                val newId = db.insertSegmentAnnotation(annotation)
+                ProgramBoundaryDetector.log(
+                    this,
+                    "标注写入: id=$newId episode=$episodeId src=$src anchor=$anchor 起点=${startPt}ms " +
+                        "终点=${if (anchor == "start") "无(单点)" else "${endPt}ms"} fingerprintId=$fingerprintId " +
+                        "programKey=$programKey conf=$conf 特征=$featJson for episode=$episodeId"
+                )
+                runOnUiThread {
+                    val tip = if (!hasSeam) {
+                        "该点无明显接缝，已记录，暂不参与后续学习"
+                    } else {
+                        "边界特征已记录（置信度$conf，${if (anchor == "both") "首尾同源" else "单点"}）"
+                    }
+                    Toast.makeText(this, if (newId > 0) tip else "标注写入失败", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Throwable) {
+                ProgramBoundaryDetector.log(this, "标注写入异常: ${e.javaClass.simpleName}: ${e.message} src=$src anchor=$anchor for episode=$episodeId")
+                runOnUiThread {
+                    Toast.makeText(this, "标注失败：${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    /** v3.2.111: 标注用的"栏目+档位"键（栏目取 programName/title，档位取节目起始整点） */
+    private fun buildProgramAnnotationKey(episode: Episode?): String {
+        if (episode == null) return ""
+        val column = episode.programName?.takeIf { it.isNotBlank() } ?: episode.title
+        val slot = try {
+            val base = if (episode.startTime > 0) episode.startTime else episode.broadcastAt.toLongOrNull() ?: 0L
+            if (base <= 0L) "" else {
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = base }
+                String.format("%02d:00", cal.get(java.util.Calendar.HOUR_OF_DAY))
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        return if (slot.isEmpty()) column else "$column@$slot"
     }
 
     // v3.0.4: 检查通知权限后启动水分指纹服务

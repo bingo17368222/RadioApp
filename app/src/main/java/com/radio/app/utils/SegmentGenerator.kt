@@ -206,6 +206,12 @@ object SegmentGenerator {
     @Volatile
     private var lastLayer1WaterRanges: List<Pair<Long, Long>> = emptyList()
 
+    // v3.2.111: 最近一次第一层实测的 HEAD（文件时间 − 播放器时间，逐文件量）。
+    // 边界精修与标注特征都要把播放器时间换算到 PCM 文件时间，必须用同一份实测值，
+    // 禁止任何"固定偏移"。generateJiuAiTingSegments 受全局锁保护，单并发，无需额外同步。
+    @Volatile
+    private var lastHeadOffsetMs: Long = 0L
+
     // v3.1.12: 指纹审核日志同时写入文件（logcat + 持久日志文件）
     // v3.1.175-fix: 每一行加上版本标志，避免版本混淆
     private fun writeFingerprintLog(context: Context, message: String) {
@@ -1476,6 +1482,111 @@ object SegmentGenerator {
             i--
         }
         return cutCount
+    }
+
+    /**
+     * v3.2.111: 小节目边界精修——把离线验证过的起点/终点判据落到最终分段上。
+     *
+     * 只处理"水↔干"类型切换的接缝（真正的段落边界），逐个接缝判定：
+     * 1. 同一偏移 + 前窗↔后窗交叉互测 ≥0.85 → 同一素材连续，不切（禁止用指纹切换当边界）；
+     * 2. 水→干走起点判定（三尺度过渡 + 谷/落差/硬起音/数字静音孔 + Q95 定位，容差 ±3s）；
+     *    干→水走终点判定（能量单调衰减到最低点 + 0.25s 内回升，或近静音段最低点，容差 ±1s）；
+     * 3. 低置信或判不出 → 保持原接缝不动，输出 boundary=none 与原因（绝不"猜一个切点"）；
+     * 4. 切点只取 t 或声学事件点：多拷贝素材端点双向不可信，不得作为锚点（此处仅记录，不改判）。
+     *
+     * @return 实际移动的接缝数量
+     */
+    private fun refineProgramBoundaries(
+        context: Context,
+        episodeId: String,
+        segments: MutableList<VoiceSegment>,
+        pcmFile: File?,
+        headMs: Long,
+        durationMs: Long
+    ): Int {
+        if (pcmFile == null || !pcmFile.exists() || segments.size < 2) {
+            ProgramBoundaryDetector.log(context, "精修: 跳过（无PCM或分段不足2段） for episode=$episodeId")
+            return 0
+        }
+        val head = ProgramBoundaryDetector.HeadMeasurement(
+            headMs,
+            pcmFile.length() / 32L,
+            durationMs,
+            "沿用第一层实测HEAD"
+        )
+        var applied = 0
+        var skipped = 0
+        for (i in 0 until segments.size - 1) {
+            val left = segments[i]
+            val right = segments[i + 1]
+            if (left.end != right.start) continue
+            val junction = left.end
+            val leftWater = !left.hasVoice && isWaterLabel(left.label)
+            val rightWater = !right.hasVoice && isWaterLabel(right.label)
+            if (leftWater == rightWater) continue
+            // 碎段交给硬校验（R2），边界精修只针对成规模的段
+            if (left.end - left.start < 3_000L || right.end - right.start < 3_000L) continue
+
+            // 素材端点双向不可信：接缝若正好落在第一层水区端点，只记录、不作为锚点依据
+            val atMaterialEndpoint = lastLayer1WaterRanges.any {
+                kotlin.math.abs(it.first - junction) < 60L || kotlin.math.abs(it.second - junction) < 60L
+            }
+            if (atMaterialEndpoint) {
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms 与指纹水区端点重合——素材端点双向不可信(左端可差50~57s/右端可溢出17~155s)，" +
+                        "切点仅由声学接缝决定 for episode=$episodeId"
+                )
+            }
+
+            // 同一偏移交叉互测：≥0.85 判连续，不切
+            val cross = ProgramBoundaryDetector.crossTestSameOffset(pcmFile, junction, 10_000L, headMs)
+            if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)}≥${ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM}" +
+                        " → 判同一素材连续，boundary=none（不切） for episode=$episodeId"
+                )
+                skipped++
+                continue
+            }
+
+            val decision = if (leftWater && !rightWater) {
+                // 水→干：小节目起点
+                ProgramBoundaryDetector.decideStart(pcmFile, junction, head, context, episodeId)
+            } else {
+                // 干→水：小节目终点
+                ProgramBoundaryDetector.decideEnd(pcmFile, junction, head, context, episodeId)
+            }
+            val b = decision.boundaryMs
+            if (!decision.isUsable || b == null) {
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms boundary=none 置信度=${decision.confidence.cn} 原因=${decision.noneReason ?: decision.reason} for episode=$episodeId"
+                )
+                skipped++
+                continue
+            }
+            // 保持时间轴连续：只移动这一段接缝，且两侧各留 ≥1.5s（满足硬校验 R2 最短段）
+            val newBoundary = b.coerceIn(left.start + 1_500L, right.end - 1_500L)
+            if (newBoundary == junction) {
+                skipped++
+                continue
+            }
+            left.end = newBoundary
+            right.start = newBoundary
+            applied++
+            ProgramBoundaryDetector.log(
+                context,
+                "精修: junction=${junction}ms → ${newBoundary}ms（移动${newBoundary - junction}ms）置信度=${decision.confidence.cn} " +
+                    "原因=${decision.reason} 特征=${decision.features} for episode=$episodeId"
+            )
+        }
+        ProgramBoundaryDetector.log(
+            context,
+            "精修完成: 移动接缝${applied}处，保持不动${skipped}处（含boundary=none），总段数${segments.size} for episode=$episodeId"
+        )
+        return applied
     }
 
     /**
@@ -3876,6 +3987,19 @@ object SegmentGenerator {
             Log.i(TAG, "三层架构: 指纹区间强制切出${fpSongCutCount}个歌曲/片头段 for episode=$episodeId")
         }
 
+        // v3.2.111: 小节目边界精修——起点/终点判据落地（三尺度指纹过渡 + 双尺度声学事件 + 交叉互测）。
+        // 低置信/判不出时保持原接缝不动（boundary=none），绝不按固定偏移或素材端点猜切点。
+        val refinedBoundaryCount = try {
+            refineProgramBoundaries(context, episodeId, finalSegments, pcmSourceFile, lastHeadOffsetMs, effectiveDurationMs)
+        } catch (e: Throwable) {
+            writeFingerprintLog(context, "边界精修异常: ${e.javaClass.name}: ${e.message} for episode=$episodeId")
+            0
+        }
+        if (refinedBoundaryCount > 0) {
+            writeFingerprintLog(context, "三层架构: 边界精修移动${refinedBoundaryCount}处接缝，总段数: ${finalSegments.size}段")
+            Log.i(TAG, "三层架构: 边界精修移动${refinedBoundaryCount}处接缝 for episode=$episodeId")
+        }
+
         // v3.1.240-hard: 【运行时硬校验·铁律固化】在任何后续逻辑与返回前，对最终结果强制执行
         // 不可变规则（R1时间轴连续/R2无同类型碎段/R3长度上限/R4标签合法），并对可自动修正项就地修复。
         // 这是"永久规则不依赖记忆"的兜底：只要本函数在 generateJiuAiTingSegments 中被调用，
@@ -4602,13 +4726,30 @@ object SegmentGenerator {
         Log.i(TAG, fpMsgTime)
         writeFingerprintLog(context, fpMsgTime)
 
-        // 计算每帧对应的毫秒数，用于将帧位置映射为时间
-        val msPerFrame = durationMs.toFloat() / fullArray.size.toFloat()
+        // v3.2.111: 时间基准——固定帧周期 123.82ms + 逐文件实测 HEAD 校正。
+        // 旧实现 msPerFrame=durationMs/frames 把"文件时长误差/尾部缺失"摊进帧周期，帧位置越漂越远；
+        // HEAD（文件时间 − 播放器时间）是逐文件量（实测过 +0.05s、+0.0794s），必须每个文件实测，
+        // 禁止沿用任何固定常数（历史上错用过固定 2.66 秒）。
+        val msPerFrame = ProgramBoundaryDetector.CHROMAPRINT_FRAME_MS
+        val headInfo = ProgramBoundaryDetector.measureHead(
+            pcmFile,
+            durationMs,
+            File(pcmFile.parentFile, pcmFile.nameWithoutExtension + ".info")
+        )
+        lastHeadOffsetMs = headInfo.headMs
+        fun framesToPlayerMs(frames: Int): Long =
+            ProgramBoundaryDetector.frameToPlayerMs(frames, headInfo).coerceIn(0L, durationMs)
         // 窗口帧数：15秒窗口
         val windowFrames = (WINDOW_MS / msPerFrame).toInt().coerceAtLeast(50)
         // 步进帧数：5秒步长
         val stepFrames = (STEP_MS / msPerFrame).toInt().coerceAtLeast(10)
         val maxOffset = fullArray.size - windowFrames
+        writeFingerprintLog(
+            context,
+            "第一层滑动窗口: 时间基准 固定帧周期=${msPerFrame}ms, 实测HEAD=${headInfo.headMs}ms(${headInfo.method}), " +
+                "帧数=${fullArray.size}, 文件时长=${headInfo.pcmDurationMs}ms, 播放器时长=${headInfo.playerDurationMs}ms, " +
+                "窗口=${windowFrames}帧(${WINDOW_MS}ms), 步长=${stepFrames}帧(${STEP_MS}ms) for episode=$episodeId"
+        )
 
         // ========== 长指纹全局对齐预扫（v3.2.10-fix） ==========
         // 根因：自动晋升指纹多为长指纹（观察池最低15秒）。晋升前观察池用"整段vs整段+1帧粒度全滑动"(
@@ -4705,8 +4846,9 @@ object SegmentGenerator {
                         }
                     }
                     if (matched) {
-                        val startMs = (hitStartP * msPerFrame).toLong()
-                        val endMs = ((hitStartP + tl) * msPerFrame).toLong()
+                        // v3.2.111: 帧位置 → 播放器时间（固定帧周期 + 实测 HEAD 校正）
+                        val startMs = framesToPlayerMs(hitStartP)
+                        val endMs = framesToPlayerMs(hitStartP + tl)
                         matchedRanges.add(startMs to endMs)
                         // v3.2.71: 记录命中素材去重key+相似度，生成水段时挂载
                         hitRecords.add(Layer1Hit(entry.originalFp, (bestRawSim * 100).toInt(), startMs, endMs))
@@ -4815,8 +4957,8 @@ object SegmentGenerator {
                     // 修复：命中后在该窗口内以1帧粒度对命中指纹做滑动对齐，取最高相似度的
                     // 起点，把水货区间收敛到该指纹真实覆盖范围（最多扩展HIT_ALIGN_SLACK_MS
                     // 吸收对齐抖动），使边缘独特讲话落入"待处理"区，交由第2层VAD正确回切。
-                    var hitStartMs = (framePos * msPerFrame).toLong()
-                    var hitEndMs = ((framePos + windowFrames) * msPerFrame).toLong()
+                    var hitStartMs = framesToPlayerMs(framePos)
+                    var hitEndMs = framesToPlayerMs(framePos + windowFrames)
                     val hitFp = candidates.firstOrNull { it.id == matchedFpId }
                     if (hitFp != null && hitFp.parsed.size in 8..windowFrames) {
                         val tl = hitFp.parsed.size
@@ -4833,8 +4975,8 @@ object SegmentGenerator {
                         val slackFrames = (HIT_ALIGN_SLACK_MS / msPerFrame).toInt().coerceAtLeast(0)
                         val trimStart = (bestAlignedPos - slackFrames).coerceAtLeast(framePos)
                         val trimEnd = (bestAlignedPos + tl + slackFrames).coerceAtMost(framePos + windowFrames)
-                        hitStartMs = (trimStart * msPerFrame).toLong()
-                        hitEndMs = (trimEnd * msPerFrame).toLong()
+                        hitStartMs = framesToPlayerMs(trimStart)
+                        hitEndMs = framesToPlayerMs(trimEnd)
                     }
                     val startMs = hitStartMs
                     val endMs = hitEndMs
@@ -4918,6 +5060,37 @@ object SegmentGenerator {
                 mergedRanges.add(range)
             }
         }
+
+        // v3.2.111: 禁用"最佳指纹切换"当边界——两段水区之间的小间隙若在同一偏移上前窗↔后窗
+        // 交叉互测仍 ≥0.85，说明是同一素材仍在延续（fid 变化只代表哪份拷贝略好），必须判为连续、合并，
+        // 不得在间隙处切出新边界。间隙过大（>FP_SWITCH_MAX_GAP_MS）不做互测，仍保留为待处理区。
+        val FP_SWITCH_MAX_GAP_MS = 15_000L
+        val mergedByContinuity = mutableListOf<Pair<Long, Long>>()
+        for (range in mergedRanges) {
+            val last = mergedByContinuity.lastOrNull()
+            if (last != null && range.first - last.second in 0L..FP_SWITCH_MAX_GAP_MS) {
+                val junction = (last.second + range.first) / 2
+                val cross = ProgramBoundaryDetector.crossTestSameOffset(pcmFile, junction, 10_000L, headInfo.headMs)
+                if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
+                    mergedByContinuity[mergedByContinuity.size - 1] = last.first to maxOf(last.second, range.second)
+                    writeFingerprintLog(
+                        context,
+                        "指纹切换守卫: 间隙${last.second}~${range.first}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)}≥${ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM}，" +
+                            "判为同一素材连续，合并两段（不以指纹切换当边界） for episode=$episodeId"
+                    )
+                    continue
+                } else {
+                    writeFingerprintLog(
+                        context,
+                        "指纹切换守卫: 间隙${last.second}~${range.first}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)}<${ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM}，保留为真实过渡 for episode=$episodeId"
+                    )
+                }
+            }
+            mergedByContinuity.add(range)
+        }
+        mergedRanges.clear()
+        mergedRanges.addAll(mergedByContinuity)
+
         // v3.2.18-fix: 保存第一层指纹水货区间供抢救线抑制与最终片头强制切出使用
         lastLayer1WaterRanges = mergedRanges.map { it.first to it.second }
 

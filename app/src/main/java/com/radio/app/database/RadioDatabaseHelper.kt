@@ -44,7 +44,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
 
     companion object {
         private const val DATABASE_NAME = "radio_app.db"
-        private const val DATABASE_VERSION = 21
+        private const val DATABASE_VERSION = 22
         private const val TABLE_PLAY_PROGRESS = "play_progress"
         private const val TABLE_TRANSCRIPTS = "transcripts"
         private const val TABLE_DISLIKED_EPISODES = "disliked_episodes"
@@ -59,6 +59,28 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         private const val TABLE_FINGERPRINT_GROUP_MEMBERS = "fingerprint_group_members"
         // v3.2.2: 候选指纹观察池表
         private const val TABLE_FINGERPRINT_OBSERVATION_POOL = "fingerprint_observation_pool"
+        // v3.2.111: 小节目边界人工标注表
+        private const val TABLE_SEGMENT_ANNOTATIONS = "segment_annotations"
+
+        // v3.2.111: 标注表建表语句（onCreate 与 onUpgrade 共用，避免两处 DDL 漂移）。
+        // 字段：id / episode_id / fingerprint_id（关联 audio_fingerprints.id，不改该表）/
+        // program_key（栏目+档位）/ start_ms / end_ms（可空，单点标注只有一端）/
+        // anchor（start/end/both）/ src（menu_start/menu_end/menu_full）/ feat_json（标注时即时声学特征）/
+        // conf / created_at / deleted（软删除）
+        private const val CREATE_TABLE_SEGMENT_ANNOTATIONS =
+            "CREATE TABLE IF NOT EXISTS $TABLE_SEGMENT_ANNOTATIONS (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "episode_id TEXT NOT NULL, " +
+                "fingerprint_id INTEGER DEFAULT 0, " +
+                "program_key TEXT DEFAULT '', " +
+                "start_ms INTEGER NOT NULL DEFAULT 0, " +
+                "end_ms INTEGER, " +
+                "anchor TEXT NOT NULL DEFAULT 'start', " +
+                "src TEXT NOT NULL DEFAULT 'menu_start', " +
+                "feat_json TEXT DEFAULT '', " +
+                "conf TEXT DEFAULT '', " +
+                "created_at INTEGER NOT NULL, " +
+                "deleted INTEGER DEFAULT 0)"
 
         // 观察池默认容量上限
         private const val OBSERVATION_POOL_MAX_CAPACITY = 1000
@@ -188,6 +210,9 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // v3.2.2: 候选指纹观察池表
         db.execSQL("CREATE TABLE $TABLE_FINGERPRINT_OBSERVATION_POOL (id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint_hash TEXT NOT NULL, fingerprint TEXT NOT NULL, episode_id TEXT NOT NULL, duration_ms INTEGER NOT NULL, start_ms INTEGER DEFAULT 0, end_ms INTEGER DEFAULT 0, similarity REAL NOT NULL DEFAULT 0.82, hit_count INTEGER DEFAULT 1, last_hit_time INTEGER NOT NULL, expired_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
         db.execSQL("CREATE INDEX idx_fp_obs_pool_hash ON $TABLE_FINGERPRINT_OBSERVATION_POOL(fingerprint_hash)")
+        // v3.2.111: 小节目边界人工标注表（片段列表长按菜单写入；end_ms 可空=单点标注）
+        db.execSQL(CREATE_TABLE_SEGMENT_ANNOTATIONS)
+        db.execSQL("CREATE INDEX idx_segment_annotations_episode ON $TABLE_SEGMENT_ANNOTATIONS(episode_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -285,6 +310,11 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // v3.2.75: 分段表加兜底切分标记列——兜底等分切开的段在片段列表特殊标注
         if (oldVersion < 21) {
             try { db.execSQL("ALTER TABLE $TABLE_VOICE_SEGMENTS_AI ADD COLUMN fallback_split INTEGER DEFAULT 0") } catch (_: Exception) {}
+        }
+        // v3.2.111: 小节目边界人工标注表（本轮只做最小实现：记录标注与即时特征，不做模板学习）
+        if (oldVersion < 22) {
+            db.execSQL(CREATE_TABLE_SEGMENT_ANNOTATIONS)
+            try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_segment_annotations_episode ON $TABLE_SEGMENT_ANNOTATIONS(episode_id)") } catch (_: Exception) {}
         }
     }
 
@@ -2091,6 +2121,98 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         } catch (_: Exception) {}
     }
 
+    // ===== v3.2.111: 小节目边界人工标注 =====
+
+    /**
+     * 写入一条边界标注。
+     * 单点标注只有一端：anchor=start 时 start_ms=该片段起点、end_ms 为 null；
+     * anchor=end 时 start_ms=该片段起点（便于回溯），end_ms=该片段终点；
+     * anchor=both（完整小节目）两端必须都有，且来自同一次判断（同一条记录）。
+     * @return 新记录 id，失败返回 -1
+     */
+    fun insertSegmentAnnotation(annotation: SegmentAnnotation): Long {
+        return try {
+            val db = writableDatabase
+            val values = ContentValues().apply {
+                put("episode_id", annotation.episodeId)
+                put("fingerprint_id", annotation.fingerprintId)
+                put("program_key", annotation.programKey)
+                put("start_ms", annotation.startMs)
+                if (annotation.endMs != null) put("end_ms", annotation.endMs) else putNull("end_ms")
+                put("anchor", annotation.anchor)
+                put("src", annotation.src)
+                put("feat_json", annotation.featJson)
+                put("conf", annotation.conf)
+                put("created_at", if (annotation.createdAt > 0) annotation.createdAt else System.currentTimeMillis())
+                put("deleted", if (annotation.deleted) 1 else 0)
+            }
+            db.insert(TABLE_SEGMENT_ANNOTATIONS, null, values)
+        } catch (e: Exception) {
+            Log.w("RadioDatabaseHelper", "insertSegmentAnnotation failed: ${e.message}")
+            -1L
+        }
+    }
+
+    /** 读取某节目的全部有效标注（deleted=0，按时间点升序） */
+    fun getSegmentAnnotations(episodeId: String): List<SegmentAnnotation> {
+        val out = mutableListOf<SegmentAnnotation>()
+        try {
+            val db = readableDatabase
+            db.query(
+                TABLE_SEGMENT_ANNOTATIONS, null,
+                "episode_id = ? AND deleted = 0", arrayOf(episodeId),
+                null, null, "start_ms ASC"
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        SegmentAnnotation(
+                            id = c.getLong(c.getColumnIndexOrThrow("id")),
+                            episodeId = c.getString(c.getColumnIndexOrThrow("episode_id")),
+                            fingerprintId = c.getLong(c.getColumnIndexOrThrow("fingerprint_id")),
+                            programKey = c.getString(c.getColumnIndexOrThrow("program_key")) ?: "",
+                            startMs = c.getLong(c.getColumnIndexOrThrow("start_ms")),
+                            endMs = c.getColumnIndexOrThrow("end_ms").let { if (c.isNull(it)) null else c.getLong(it) },
+                            anchor = c.getString(c.getColumnIndexOrThrow("anchor")) ?: "start",
+                            src = c.getString(c.getColumnIndexOrThrow("src")) ?: "menu_start",
+                            featJson = c.getString(c.getColumnIndexOrThrow("feat_json")) ?: "",
+                            conf = c.getString(c.getColumnIndexOrThrow("conf")) ?: "",
+                            createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+                            deleted = c.getInt(c.getColumnIndexOrThrow("deleted")) != 0
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("RadioDatabaseHelper", "getSegmentAnnotations failed: ${e.message}")
+        }
+        return out
+    }
+
+    /** 软删除标注（deleted=1，保留原始记录便于复盘） */
+    fun softDeleteSegmentAnnotation(id: Long): Boolean {
+        return try {
+            val db = writableDatabase
+            val values = ContentValues().apply { put("deleted", 1) }
+            db.update(TABLE_SEGMENT_ANNOTATIONS, values, "id = ?", arrayOf(id.toString())) > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 按去重key（完整指纹字符串）反查 audio_fingerprints.id；查不到返回 0（不改该表） */
+    fun findFingerprintIdByDedupKey(key: String?): Long {
+        if (key.isNullOrBlank()) return 0L
+        return try {
+            val db = readableDatabase
+            db.query(
+                TABLE_AUDIO_FINGERPRINTS, arrayOf("id"), "fingerprint = ?", arrayOf(key),
+                null, null, "id DESC", "1"
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
     /**
      * v3.2.2: 游标转ObservationPoolCandidate。
      */
@@ -2148,4 +2270,21 @@ data class AudioFingerprint(
     val lastMatchedAt: Long = 0,  // v3.1.41: 最后匹配时间，用于过期删除
     val matchCount: Int = 0,      // v3.2.34: 晋升后第一层命中总次数
     val savedTimeMs: Long = 0     // v3.2.34: 累计节约时间（命中区间时长之和，毫秒）
+)
+
+// v3.2.111: 小节目边界人工标注（片段列表长按菜单"标记为小节目开头/结尾/完整小节目"）。
+// 单点标注只有一端；"完整小节目"必须两端都有（由同一次判断同时写入，保证首尾同源）。
+data class SegmentAnnotation(
+    val id: Long = 0,
+    val episodeId: String = "",
+    val fingerprintId: Long = 0,   // 关联 audio_fingerprints.id（0=该段无指纹命中）
+    val programKey: String = "",   // 栏目+档位
+    val startMs: Long = 0,
+    val endMs: Long? = null,       // 可空：单点标注只有一端
+    val anchor: String = "start",  // start / end / both
+    val src: String = "menu_start",// menu_start / menu_end / menu_full
+    val featJson: String = "",     // 标注时即时算出的声学特征（谷深/落差/通量/MFCC/近静音/数字静音孔）
+    val conf: String = "",         // 特征给出的置信度（高/中/低）
+    val createdAt: Long = System.currentTimeMillis(),
+    val deleted: Boolean = false   // 软删除
 )

@@ -95,13 +95,15 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.110</div>
+  <div class="version">v3.2.111</div>
   <div class="changelog">
-    <h3>更新内容 v3.2.110</h3>
+    <h3>更新内容 v3.2.111</h3>
     <ul>
-      <li>新增过期延播半档缓存清理：预缓存清理时顺带扫描延播 5 分钟缓存，节目日期早于今天的直接删除并摘除标记，节目单同步刷新</li>
-      <li>清理时保留：当前播放/正在延播的文件、下一档延播目标、10 分钟内刚写入的文件、整档延播缓存；文件名无日期则跳过不删</li>
-      <li>容量上限清理、普通预缓存名额与延播播放/释放逻辑均不变</li>
+      <li>分段时间基准改为固定帧周期 123.82ms，并按每个文件实测的 HEAD 校正起点，帧位置不再随文件时长漂移</li>
+      <li>新增双尺度候选筛查：0.5 秒帧看语言/音乐变化，10ms 窗识别数字静音孔与近静音段（孔长按窗数×步长+窗长计算）</li>
+      <li>禁止用「最佳指纹切换」当分段边界：同一偏移前后窗交叉互测仍 ≥0.85 即判为同一素材连续</li>
+      <li>小节目起点/终点按三尺度指纹过渡 + 声学接缝判定，置信度分高中低，低置信或判不出不切分并在日志输出 boundary=none</li>
+      <li>片段列表长按菜单新增「标记为小节目开头 / 结尾 / 完整小节目」，标注时即时记录声学特征，供后续复盘</li>
     </ul>
   </div>
   <div class="changelog">
@@ -114,7 +116,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.110.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.111.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">33 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

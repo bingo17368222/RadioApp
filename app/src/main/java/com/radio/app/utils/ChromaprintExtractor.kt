@@ -457,7 +457,9 @@ object ChromaprintExtractor {
         if (parsedFull.size <= parsedTarget.size) return null
 
         val maxOffset = parsedFull.size - parsedTarget.size
-        val msPerFrame = pcmDurationMs.toFloat() / parsedFull.size.toFloat()
+        // v3.2.111: 帧→时间换算改为固定帧周期 123.82ms（不再用 pcmDuration/frames 动态摊算，
+        // 否则文件时长误差/尾部缺失会摊进帧周期，帧位置越漂越远）；HEAD 由调用方按文件实测后校正。
+        val msPerFrame = ProgramBoundaryDetector.CHROMAPRINT_FRAME_MS
         val totalBits = parsedTarget.size * 32
 
         var totalScanned = 0
