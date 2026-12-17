@@ -2141,9 +2141,11 @@ class PlayerActivity : AppCompatActivity() {
         val startPt = segment.start
         val endPt = segment.end
         val head = ProgramBoundaryDetector.measureHead(
+            this,
             java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.pcm"),
             episode?.duration ?: 0L,
-            java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.info")
+            java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.info"),
+            com.radio.app.utils.AudioSegmentAnalyzer.getCachedAudioFile(this, episodeId, episode?.audioUrl)
         )
         Toast.makeText(this, "正在计算边界特征…", Toast.LENGTH_SHORT).show()
         Thread {

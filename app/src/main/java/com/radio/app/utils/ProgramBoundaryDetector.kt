@@ -1,6 +1,8 @@
 package com.radio.app.utils
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.util.Log
 import com.radio.app.BuildConfig
 import com.radio.app.RadioApplication
@@ -64,6 +66,13 @@ object ProgramBoundaryDetector {
     // 三、素材归属
     /** 同一偏移 + 前窗↔后窗交叉互测阈值：≥0.85 判为同一素材连续 */
     const val CONTINUOUS_CROSS_SIM = 0.85f
+    /**
+     * v3.2.112: 交叉互测的区域余量（每侧）。
+     * chromaprint 每次提取都会吞掉约 16 帧起始上下文，若按 2×scale 严丝合缝取区域，
+     * 有效帧数永远凑不满 2×half，互测拿不到数据（历史日志里表现为 sim=0.000，
+     * 被误读成"相似度低→保留为真实过渡"）。这里每侧多取 2.5 秒，保证 half 帧对齐有余量。
+     */
+    private const val CROSS_TEST_MARGIN_MS = 2_500L
 
     // 四、起点
     /** 三尺度指纹过渡（10/30/60 秒） */
@@ -141,11 +150,17 @@ object ProgramBoundaryDetector {
         val isUsable: Boolean get() = boundaryMs != null && confidence != Confidence.LOW
     }
 
-    /** 交叉互测结果 */
-    data class CrossTest(val atMs: Long, val scaleMs: Long, val sim: Float)
+    /** 交叉互测结果；available=false 表示"测不出来"，绝不等于"相似度低" */
+    data class CrossTest(
+        val atMs: Long,
+        val scaleMs: Long,
+        val sim: Float,
+        val available: Boolean = true,
+        val failReason: String? = null
+    )
 
     // =====================================================================
-    // 五、日志（统一前缀，写入现有 fingerprint 日志体系）
+    // 五、日志（统一前缀 + 与其他行一致的 [[vX.Y.Z]] 版本号格式）
     // =====================================================================
 
     fun log(context: Context?, message: String) {
@@ -157,7 +172,8 @@ object ProgramBoundaryDetector {
             if (!dir.exists()) dir.mkdirs()
             val f = File(dir, "fingerprint_segment.log")
             val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-            f.appendText("$ts [v${BuildConfig.VERSION_NAME}] $line\n")
+            // v3.2.112: 与 writeFingerprintLog 保持一致的双括号版本号，便于按行过滤
+            f.appendText("$ts [[v${BuildConfig.VERSION_NAME}]] $line\n")
         } catch (_: Exception) {
         }
     }
@@ -168,28 +184,117 @@ object ProgramBoundaryDetector {
 
     /**
      * 逐文件实测 HEAD（文件时间 − 播放器时间）。
-     * 测量口径：PCM 文件实际时长与播放器申报时长之差（文件比播放器长=文件头有提前量，HEAD 为正）。
-     * 若 .info 文件里已有 headMs/startTimeMs 字段则优先采用（解码器写入的真实起点偏移）。
-     * 绝不返回任何"固定值"，实测不出时返回 0 并打日志说明。
+     *
+     * v3.2.112 改正测量口径（v3.2.111 的"文件时长−播放器时长"测不出文件头提前量，
+     * 在"PCM 尾部缺失"时只能恒返回 0）：
+     * 1) .info 里若已有 headMs/playerHeadMs 字段，优先采用（解码器写入的真实起点偏移）；
+     * 2) 探测源容器音轨：首样本 PTS + 音轨跨度，与 PCM 实长比较——
+     *    PCM 比容器音轨跨度多出来的那部分只能是解码预滚（priming），即文件头提前量；
+     * 3) 容器不可读时退化用 .info 的 mp4DurationMs 对比 PCM 实长；
+     * 4) 全都测不出时明确记 "HEAD不可测" 并按 0 处理，不再伪装成某个具体依据。
+     * 绝不会返回任何固定常数。
      */
-    fun measureHead(pcmFile: File?, playerDurationMs: Long, infoFile: File? = null): HeadMeasurement {
+    fun measureHead(
+        context: Context?,
+        pcmFile: File?,
+        playerDurationMs: Long,
+        infoFile: File? = null,
+        containerFile: File? = null
+    ): HeadMeasurement {
         if (pcmFile == null || !pcmFile.exists() || pcmFile.length() <= 0 || playerDurationMs <= 0) {
-            log(null, "HEAD实测: 缺失PCM或播放器时长(pcm=${pcmFile?.absolutePath}, playerDurationMs=$playerDurationMs)，HEAD按0处理")
+            log(
+                context,
+                "HEAD实测: 缺失PCM或播放器时长(pcm=${pcmFile?.absolutePath}, playerDurationMs=$playerDurationMs)，HEAD按0处理"
+            )
             return HeadMeasurement(0L, 0L, playerDurationMs, "缺失数据")
         }
         val pcmDurationMs = pcmFile.length() / BYTES_PER_MS
         val fromInfo = infoFile?.let { readHeadFromInfo(it) }
-        val raw = fromInfo ?: (pcmDurationMs - playerDurationMs)
-        // 文件短于播放器时长说明是"尾部缺失"，不构成文件头提前量，按 0 处理（不得据此整体偏移时间轴）
-        val headMs = if (raw < 0) 0L else raw.coerceAtMost(1000L)
-        val method = when {
-            fromInfo != null -> "info文件字段"
-            raw < 0 -> "文件短于播放器(尾部缺失)，HEAD=0"
-            else -> "文件时长−播放器时长"
+        val containerSpan = probeContainerAudioSpanMs(containerFile)
+        val mp4DurationMs = infoFile?.let { readMp4DurationFromInfo(it) } ?: 0L
+
+        val raw: Long
+        val method: String
+        when {
+            fromInfo != null -> {
+                raw = fromInfo
+                method = "info文件字段"
+            }
+            containerSpan != null -> {
+                val delta = pcmDurationMs - containerSpan.second
+                raw = delta
+                method = "容器音轨对比(首样本PTS=${containerSpan.first}ms, 音轨跨度=${containerSpan.second}ms)"
+            }
+            mp4DurationMs > 0 -> {
+                raw = pcmDurationMs - mp4DurationMs
+                method = "info.mp4DurationMs对比(mp4=${mp4DurationMs}ms)"
+            }
+            else -> {
+                raw = 0L
+                method = "HEAD不可测(无源容器且info无时长/偏移字段)，HEAD=0"
+            }
         }
-        log(null, "HEAD实测: 文件=${pcmFile.name}, pcm=${pcmDurationMs}ms, player=${playerDurationMs}ms, 原始=${raw}ms, 采用=${headMs}ms, 依据=$method")
-        return HeadMeasurement(headMs, pcmDurationMs, playerDurationMs, method)
+        // 为负说明 PCM 比参考音轨短（尾部缺失），不构成文件头提前量，按 0 处理；
+        // 上限 1000ms 防止误读异常文件导致整条时间轴被拉偏。
+        val headMs = if (method.startsWith("HEAD不可测")) 0L else if (raw < 0) 0L else raw.coerceAtMost(1000L)
+        val resolvedMethod = when {
+            method.startsWith("HEAD不可测") -> method
+            raw < 0 -> "$method，PCM短于参考音轨(尾部缺失)，HEAD=0"
+            else -> method
+        }
+        log(
+            context,
+            "HEAD实测: 文件=${pcmFile.name}, pcm=${pcmDurationMs}ms, player=${playerDurationMs}ms, " +
+                "原始=${raw}ms, 采用=${headMs}ms, 依据=$resolvedMethod"
+        )
+        return HeadMeasurement(headMs, pcmDurationMs, playerDurationMs, resolvedMethod)
     }
+
+    /**
+     * 探测源容器音轨：返回 (首样本PTS ms, 音轨跨度 ms)，不可用时返回 null。
+     * 只取首样本时间与音轨 duration 字段，不遍历全部样本（两小时文件也不慢）。
+     */
+    private fun probeContainerAudioSpanMs(container: File?): Pair<Long, Long>? {
+        if (container == null || !container.exists() || container.length() <= 0) return null
+        var extractor: MediaExtractor? = null
+        return try {
+            extractor = MediaExtractor()
+            extractor.setDataSource(container.absolutePath)
+            var audioTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    break
+                }
+            }
+            if (audioTrack < 0) return null
+            extractor.selectTrack(audioTrack)
+            val firstUs = extractor.sampleTime
+            if (firstUs < 0) return null
+            val fmt = extractor.getTrackFormat(audioTrack)
+            val spanUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else -1L
+            if (spanUs <= 0) return null
+            Pair(firstUs / 1000L, spanUs / 1000L)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                extractor?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun readMp4DurationFromInfo(infoFile: File): Long? {
+        if (!infoFile.exists()) return null
+        return try {
+            Regex("mp4DurationMs=(\\d+)").find(infoFile.readText())?.groupValues?.get(1)?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
 
     private fun readHeadFromInfo(infoFile: File): Long? {
         if (!infoFile.exists()) return null
@@ -571,35 +676,57 @@ object ProgramBoundaryDetector {
 
     /**
      * 同一偏移 + 前窗↔后窗交叉互测。
-     * 取 [at-scale, at+scale] 区域一次提取指纹，前半窗与后半窗在同一全局帧网格上等长比对，
+     * 取 [at−(scale+余量), at+(scale+余量)] 区域一次提取指纹，前窗与后窗在同一帧网格上等长比对，
      * 返回 raw 相似度。≥0.85 判为同一素材仍在延续（不是边界）。
+     *
+     * v3.2.112：区域每侧多留 CROSS_TEST_MARGIN_MS 上下文；并把"测不出来"（无PCM/越界/提取失败/
+     * 有效帧不足）与"实测相似度低"彻底分开——前者 available=false + 原因，调用方不得当成"有过渡"。
      *
      * 注意：这里只用"声学连续性"做判断，绝不拿任一份素材拷贝的左端/右端当锚点
      * （实测多拷贝左端可差 50~57 秒、右端溢出 17~155 秒）。
      */
-    fun crossTestSameOffset(pcmFile: File, atMs: Long, scaleMs: Long, headMs: Long = 0L): CrossTest {
+    fun crossTestSameOffset(pcmFile: File?, atMs: Long, scaleMs: Long, headMs: Long = 0L): CrossTest {
+        if (pcmFile == null || !pcmFile.exists() || pcmFile.length() <= 0) {
+            return CrossTest(atMs, scaleMs, 0f, false, "无PCM文件")
+        }
         val centerFileMs = playerToFileMs(atMs, headMs)
         val half = (scaleMs / CHROMAPRINT_FRAME_MS).toInt()
-        if (half < 8) return CrossTest(atMs, scaleMs, 0f)
-        val fromMs = centerFileMs - scaleMs
-        val toMs = centerFileMs + scaleMs
-        val samples = readSamples(pcmFile, fromMs, toMs) ?: return CrossTest(atMs, scaleMs, 0f)
-        val fp = ChromaprintExtractor.extractFingerprint(shortsToBytes(samples)) ?: return CrossTest(atMs, scaleMs, 0f)
+        if (half < 8) return CrossTest(atMs, scaleMs, 0f, false, "尺度过小(half=${half}帧)")
+        val margin = scaleMs + CROSS_TEST_MARGIN_MS
+        val fromMs = centerFileMs - margin
+        val toMs = centerFileMs + margin
+        val samples = readSamples(pcmFile, fromMs, toMs)
+            ?: return CrossTest(atMs, scaleMs, 0f, false, "PCM读取越界(${fromMs}~${toMs}ms)")
+        val fp = ChromaprintExtractor.extractFingerprint(shortsToBytes(samples))
+            ?: return CrossTest(atMs, scaleMs, 0f, false, "指纹提取失败")
         val parsed = ChromaprintExtractor.parseFingerprint(fp)
-        if (parsed.size < half * 2) return CrossTest(atMs, scaleMs, 0f)
+        if (parsed.size < half * 2 + 1) {
+            return CrossTest(atMs, scaleMs, 0f, false, "有效帧不足(${parsed.size}<${half * 2})")
+        }
         val arr = parsed.toIntArray()
-        val midIdx = parsed.size / 2
-        val len = min(half, min(midIdx, parsed.size - midIdx))
-        if (len < 8) return CrossTest(atMs, scaleMs, 0f)
-        val sim = ChromaprintExtractor.compareSliceRaw(arr, midIdx, len, arr.copyOfRange(0, len))
-        return CrossTest(atMs, scaleMs, sim)
+        // 帧网格以区域起点起算；chromaprint 起始上下文会吃掉十几帧，中心帧夹到可切范围内
+        val centerIdx = ((centerFileMs - fromMs) / CHROMAPRINT_FRAME_MS).roundToInt()
+            .coerceIn(half, parsed.size - half)
+        val before = arr.copyOfRange(centerIdx - half, centerIdx)
+        val sim = ChromaprintExtractor.compareSliceRaw(arr, centerIdx, half, before)
+        return CrossTest(atMs, scaleMs, sim, true, null)
     }
 
-    /** 同偏移交叉互测 ≥0.85 → 判为连续（禁止把"最佳指纹切换"当边界） */
-    fun isContinuous(pcmFile: File, atMs: Long, scaleMs: Long = 10_000L, headMs: Long = 0L): Boolean {
+    /** 同偏移交叉互测 ≥0.85 → 判为连续（禁止把"最佳指纹切换"当边界）；测不出来时记明原因 */
+    fun isContinuous(
+        context: Context?,
+        pcmFile: File?,
+        atMs: Long,
+        scaleMs: Long = 10_000L,
+        headMs: Long = 0L
+    ): Boolean {
         val t = crossTestSameOffset(pcmFile, atMs, scaleMs, headMs)
+        if (!t.available) {
+            log(context, "交叉互测不可用: at=${atMs}ms scale=${scaleMs}ms 原因=${t.failReason}，本次不作连续判定")
+            return false
+        }
         val continuous = t.sim >= CONTINUOUS_CROSS_SIM
-        log(null, "交叉互测: at=${atMs}ms scale=${scaleMs}ms sim=${"%.3f".format(t.sim)} 阈值=$CONTINUOUS_CROSS_SIM → ${if (continuous) "连续(不切)" else "有过渡"}")
+        log(context, "交叉互测: at=${atMs}ms scale=${scaleMs}ms sim=${"%.3f".format(t.sim)} 阈值=$CONTINUOUS_CROSS_SIM → ${if (continuous) "连续(不切)" else "有过渡"}")
         return continuous
     }
 
@@ -611,6 +738,61 @@ object ProgramBoundaryDetector {
         val parsed = ChromaprintExtractor.parseFingerprint(fp)
         if (parsed.size < 8) return null
         return parsed.toIntArray()
+    }
+
+    /**
+     * v3.2.112: 双尺度候选摘要（每个待判定接缝打三条，便于事后复盘阈值是否合理）。
+     * 1) 数字静音孔：数量 + 最长孔（孔长按 (窗数−1)×步长+窗长 计算）；
+     * 2) 近静音段：段数 + 最长时长；
+     * 3) 阈值：起点定位用的谱通量 Q95、终点定位用的谱通量 Q97、RMS Q95。
+     */
+    fun logCandidateSummary(
+        context: Context?,
+        pcmFile: File?,
+        atMs: Long,
+        headMs: Long,
+        episodeId: String,
+        kind: String = "junction"
+    ) {
+        if (pcmFile == null || !pcmFile.exists() || pcmFile.length() <= 0) {
+            log(context, "候选摘要: 跳过（无PCM） kind=$kind at=${atMs}ms for episode=$episodeId")
+            return
+        }
+        val half = 6_000L
+        val fromFile = playerToFileMs(atMs - half, headMs).coerceAtLeast(0L)
+        val toFile = playerToFileMs(atMs + half, headMs)
+        val levels = readLevels(pcmFile, fromFile, toFile)
+        if (levels.dbfs.isEmpty()) {
+            log(context, "候选摘要: 跳过（电平序列为空，区域=${fromFile}~${toFile}ms） kind=$kind at=${atMs}ms for episode=$episodeId")
+            return
+        }
+        val holes = detectDigitalSilenceHoles(levels)
+        val near = detectNearSilenceSpans(levels)
+        val longestHole = holes.maxByOrNull { it.durationMs }
+        val longestNear = near.maxByOrNull { it.durationMs }
+        log(
+            context,
+            "候选摘要(孔): 数字静音孔=${holes.size}个, 最长孔=${longestHole?.durationMs ?: 0L}ms@${longestHole?.startMs ?: -1L}ms, " +
+                "阈值≤${DIGITAL_SILENCE_DBFS}dBFS且孔长≥${MIN_HOLE_MS}ms(${FINE_WIN_MS}ms窗/${FINE_STEP_MS}ms步), " +
+                "区域=${fromFile}~${toFile}ms kind=$kind for episode=$episodeId"
+        )
+        log(
+            context,
+            "候选摘要(近静音): 近静音段=${near.size}段, 最长=${longestNear?.durationMs ?: 0L}ms@${longestNear?.startMs ?: -1L}ms, " +
+                "阈值=${NEAR_SILENCE_WINDOW_MS}ms滑均≤${NEAR_SILENCE_DBFS}dBFS kind=$kind for episode=$episodeId"
+        )
+        val flux = fluxSeries(pcmFile, fromFile, toFile, levels)
+        val q95Flux = percentile(flux, START_LOCATE_PERCENTILE)
+        val q97Flux = percentile(flux, END_LOCATE_PERCENTILE)
+        val q95Rms = percentile(levels.dbfs, START_LOCATE_PERCENTILE)
+        val q97Rms = percentile(levels.dbfs, END_LOCATE_PERCENTILE)
+        log(
+            context,
+            "候选摘要(阈值): 起点谱通量Q${START_LOCATE_PERCENTILE.toInt()}=${"%.4f".format(q95Flux)}, " +
+                "终点谱通量Q${END_LOCATE_PERCENTILE.toInt()}=${"%.4f".format(q97Flux)}, " +
+                "RMS Q${START_LOCATE_PERCENTILE.toInt()}=${"%.1f".format(q95Rms)}dBFS(判定线), " +
+                "RMS Q${END_LOCATE_PERCENTILE.toInt()}=${"%.1f".format(q97Rms)}dBFS, 点数=${levels.dbfs.size} kind=$kind for episode=$episodeId"
+        )
     }
 
     /** 在已提取的帧数组上做"同一偏移 + 前窗↔后窗"交叉互测（centerFileMs 为文件时间轴） */

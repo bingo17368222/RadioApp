@@ -1505,7 +1505,12 @@ object SegmentGenerator {
         durationMs: Long
     ): Int {
         if (pcmFile == null || !pcmFile.exists() || segments.size < 2) {
-            ProgramBoundaryDetector.log(context, "精修: 跳过（无PCM或分段不足2段） for episode=$episodeId")
+            // v3.2.112: 分开写清两种跳过原因，避免"分段不足2段"掩盖真正的 PCM 缺失
+            val why = when {
+                pcmFile == null || !pcmFile.exists() -> "确实无可用PCM(入口PCM与本次再生PCM均不存在)"
+                else -> "分段不足2段(${segments.size}段)"
+            }
+            ProgramBoundaryDetector.log(context, "精修: 跳过（$why） for episode=$episodeId")
             return 0
         }
         val head = ProgramBoundaryDetector.HeadMeasurement(
@@ -1539,9 +1544,20 @@ object SegmentGenerator {
                 )
             }
 
-            // 同一偏移交叉互测：≥0.85 判连续，不切
+            // v3.2.112: 双尺度候选摘要（孔/近静音/阈值各一条），便于事后复盘判据是否走在合理区间
+            ProgramBoundaryDetector.logCandidateSummary(
+                context, pcmFile, junction, headMs, episodeId,
+                kind = if (leftWater) "start" else "end"
+            )
+
+            // 同一偏移交叉互测：≥0.85 判连续，不切；测不出来单独记账，不当成"有过渡"
             val cross = ProgramBoundaryDetector.crossTestSameOffset(pcmFile, junction, 10_000L, headMs)
-            if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
+            if (!cross.available) {
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms 交叉互测不可用(${cross.failReason})，本次不作连续判定，继续走声学判定 for episode=$episodeId"
+                )
+            } else if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
                 ProgramBoundaryDetector.log(
                     context,
                     "精修: junction=${junction}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)}≥${ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM}" +
@@ -3020,6 +3036,9 @@ object SegmentGenerator {
         val pcmCacheDir = com.radio.app.RadioApplication.getPcmCacheDir(context)
         val fullPcmFile = File(pcmCacheDir, "${episodeId}_full.pcm")
         val fullInfoFile = File(pcmCacheDir, "${episodeId}_full.info")
+        // v3.2.112: 本次运行"再生"出来的完整 PCM。入口缺失 PCM 时走再生分支，
+        // 后续边界精修必须拿到它，否则新功能会被"入口 PCM 为 null"整体短路。
+        var regeneratedPcmFile: File? = null
 
         // v3.1.44: 检查完整PCM时长是否与节目时长匹配，缺少5%以上重新生成
         val pcmSourceFile = if (fullPcmFile.exists() && fullPcmFile.length() > 16000) {
@@ -3547,6 +3566,7 @@ object SegmentGenerator {
                     val pcmCacheDir = com.radio.app.RadioApplication.getPcmCacheDir(context)
                     val newFullPcm = File(pcmCacheDir, "${episodeId}_full.pcm")
                     if (newFullPcm.exists() && newFullPcm.length() > 0) {
+                        regeneratedPcmFile = newFullPcm
                         Log.i(TAG, "三层架构: PCM重新生成成功，运行优化VAD+YAMNet for episode=$episodeId")
                         // v3.2.76: 全局号段500（第2层-A起点）
             SegmentNotificationHelper.update(context, episodeId, episodeTitle, 500, "PCM生成完成，开始VAD分析")
@@ -3989,8 +4009,14 @@ object SegmentGenerator {
 
         // v3.2.111: 小节目边界精修——起点/终点判据落地（三尺度指纹过渡 + 双尺度声学事件 + 交叉互测）。
         // 低置信/判不出时保持原接缝不动（boundary=none），绝不按固定偏移或素材端点猜切点。
+        // v3.2.112: PCM 入参取"入口 PCM 或本次再生后的完整 PCM"二者可用者——再生路径不得妨碍精修。
+        val refinePcmFile = if (pcmSourceFile != null && pcmSourceFile.exists() && pcmSourceFile.length() > 0) {
+            pcmSourceFile
+        } else {
+            regeneratedPcmFile
+        }
         val refinedBoundaryCount = try {
-            refineProgramBoundaries(context, episodeId, finalSegments, pcmSourceFile, lastHeadOffsetMs, effectiveDurationMs)
+            refineProgramBoundaries(context, episodeId, finalSegments, refinePcmFile, lastHeadOffsetMs, effectiveDurationMs)
         } catch (e: Throwable) {
             writeFingerprintLog(context, "边界精修异常: ${e.javaClass.name}: ${e.message} for episode=$episodeId")
             0
@@ -4731,10 +4757,14 @@ object SegmentGenerator {
         // HEAD（文件时间 − 播放器时间）是逐文件量（实测过 +0.05s、+0.0794s），必须每个文件实测，
         // 禁止沿用任何固定常数（历史上错用过固定 2.66 秒）。
         val msPerFrame = ProgramBoundaryDetector.CHROMAPRINT_FRAME_MS
+        // v3.2.112: HEAD 改用"容器音轨跨度对比"口径（v3.2.111 的时长差口径测不出文件头提前量），
+        // 并把日志传 context 落盘，不再只进 logcat。
         val headInfo = ProgramBoundaryDetector.measureHead(
+            context,
             pcmFile,
             durationMs,
-            File(pcmFile.parentFile, pcmFile.nameWithoutExtension + ".info")
+            File(pcmFile.parentFile, pcmFile.nameWithoutExtension + ".info"),
+            AudioSegmentAnalyzer.getCachedAudioFile(context, episodeId, null)
         )
         lastHeadOffsetMs = headInfo.headMs
         fun framesToPlayerMs(frames: Int): Long =
@@ -5071,7 +5101,14 @@ object SegmentGenerator {
             if (last != null && range.first - last.second in 0L..FP_SWITCH_MAX_GAP_MS) {
                 val junction = (last.second + range.first) / 2
                 val cross = ProgramBoundaryDetector.crossTestSameOffset(pcmFile, junction, 10_000L, headInfo.headMs)
-                if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
+                if (!cross.available) {
+                    // v3.2.112: 测不出来 ≠ 相似度低。绝不再把失败写成"sim=0 保留为真实过渡"。
+                    writeFingerprintLog(
+                        context,
+                        "指纹切换守卫: 间隙${last.second}~${range.first}ms 交叉互测不可用(${cross.failReason})，" +
+                            "本次不作连续判定，保留为待处理区 for episode=$episodeId"
+                    )
+                } else if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
                     mergedByContinuity[mergedByContinuity.size - 1] = last.first to maxOf(last.second, range.second)
                     writeFingerprintLog(
                         context,
