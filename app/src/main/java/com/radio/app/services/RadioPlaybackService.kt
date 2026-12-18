@@ -1996,10 +1996,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     delayRemaining.add("${ep.title}(${ep.id})[下载失败黑名单]")
                     continue
                 }
-                // v3.2.108: 本轮最多准备一个延播缓存，只认"当前播放位置之后第一个切换点"；
-                // 其余切换点只记录、不提前备（等播放位置推进后再算），不统计为待下。
-                if (delaySwitchCount > 1) {
-                    delayRemaining.add("${ep.title}(${ep.id})[非首个切换点, 等到点再备]")
+                // v3.2.108: 本轮最多准备一个延播缓存；其余切换点只记录、不提前备（等播放位置推进后再算）。
+                // v3.2.113-fix: 截断条件由"切换点序号>1"改为"本轮已选中目标"——原写法在第1个切换点
+                // 已缓存(continue跳过)后，第2~N个因序号>1全部被拦，delayTarget 恒为 null，
+                // 延播预缓存永久停滞（precache.log 每轮"本轮准备第0个...首个切换点已缓存或不可用"）。
+                // 已缓存/黑名单跳过不占目标名额，本轮取第一个真正未备的切换点（仍每轮只备一个，不发散）。
+                if (delayTarget != null) {
+                    delayRemaining.add("${ep.title}(${ep.id})[本轮已有目标, 等到点再备]")
                     continue
                 }
                 // 前置条件：前档（喜欢节目）已缓存，才给这一档 disliked 准备 5 分钟缓存
@@ -2012,10 +2015,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (!prevCached) {
                     delayPrevNotCached++
                     delayRemaining.add("${ep.title}(${ep.id})[前档未缓存, 本轮跳过]")
-                    writePreCacheLog("DELAY-PLAY: 本轮跳过——首个切换点前档未缓存: " +
+                    writePreCacheLog("DELAY-PLAY: 本轮跳过——首个未备切换点前档未缓存: " +
                             "前档=${prev?.title ?: "无"}(${prev?.id ?: "-"}), 前档file=${prevFile.ifBlank { "无" }}, " +
                             "目标=${ep.title}(${ep.id}); 不提前备、不往后跳着备")
-                    continue
+                    // v3.2.108 原意：前档未缓存则本轮整个跳过，不往后跳着备（保持 v3.2.108 语义）
+                    break
                 }
                 delayTarget = ep
                 delayTargetFile = f
@@ -2108,7 +2112,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val remainingDesc = if (delayRemaining.isEmpty()) "无" else
                 delayRemaining.take(10).joinToString(" | ") + (if (delayRemaining.size > 10) " 等共${delayRemaining.size}个" else "")
             writePreCacheLog("DELAY-PLAY: 切换点总数=$delaySwitchCount, 已备(已缓存/已打标)=$delayAlreadyCached, " +
-                    "本轮准备第${if (delayTarget != null) delayTargetOrdinal else 0}个, 前档未缓存跳过=$delayPrevNotCached, " +
+                    "本轮选中=${if (delayTarget != null) "第${delayTargetOrdinal}个未备切换点" else "无"}, 前档未缓存跳过=$delayPrevNotCached, " +
                     "其余切换点仅记录、不提前备(不计入待下)=${delayRemaining.size}个: $remainingDesc")
             writePreCacheLog("DELAY-PLAY: 名额口径——普通名额 futureCachedCount=$futureCachedCount/$targetCount, 整档延播计入名额=$fullDelayCached/$targetCount")
             val dt = delayTarget
@@ -2117,7 +2121,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (delayPrevNotCached > 0) {
                     writePreCacheLog("DELAY-PLAY: 本轮因首个切换点前档未缓存而跳过（前档未缓存=$delayPrevNotCached），不提前备")
                 } else {
-                    writePreCacheLog("DELAY-PLAY: 首个切换点已缓存或不可用，本轮无需准备延播缓存（不发散到更远切换点）")
+                    writePreCacheLog("DELAY-PLAY: 本轮无需准备延播缓存——未备切换点=0(全部已缓存/黑名单/文件名无效)")
                 }
             } else if (delayPartialMode) {
                 writePreCacheLog("DELAY-PLAY: 方式=A 部分下载(延播缓存不计名额), ep=${dt.id}, file=$df, " +
@@ -10076,8 +10080,17 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      * 只用本地数据（当日节目单 DB + 预缓存队列 + 当日保存列表），避免主线程网络请求。
      * 排序键与 buildPlaybackSchedule 一致：日期 → ID 序号（跨天节目按同名档位归位）→ startTime。
      */
-    private fun findNextAdjacentEpisode(): Episode? {
-        val cur = currentEpisode ?: return null
+    private fun findNextAdjacentEpisode(): Episode? = findAdjacentNextWithPrev().second
+
+    /**
+     * v3.2.114: 取"紧邻下一档"及其前档。
+     * 根因（12-18 实测）：原实现只按列表顺序取当前节目的下一条，而列表可能因缺档/乱序
+     * 直接跳过中间档——早高峰 -1 之后列表直接给出 11:00 的《数码大玩家》，9:00/10:00 两档缺席，
+     * 导致延播播了 11 点的节目。现改为"时间优先"：按 startTime 取时间上紧邻的那一档，
+     * 列表顺序与时间顺序不一致时采用时间更早者，并把两侧结果与当前±3 快照写日志便于核对。
+     */
+    private fun findAdjacentNextWithPrev(): Pair<Episode?, Episode?> {
+        val cur = currentEpisode ?: return null to null
         val curId = cur.id ?: ""
         val curDate = cur.broadcastAt?.take(10) ?: ""
         val list = buildAdjacentOrderedList(cur)
@@ -10086,19 +10099,63 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             // 兜底：同日期按 ID 序号取当前节目之后的第一条
             val curIdxNum = extractEpisodeIndex(cur)
             if (curDate.isNotBlank() && curIdxNum != Int.MAX_VALUE) {
-                return list.firstOrNull {
+                val fb = list.firstOrNull {
                     it.broadcastAt?.take(10) == curDate && extractEpisodeIndex(it) > curIdxNum
                 }
+                return cur to fb
             }
             writeNotifDetailLog("delayPlay: 当前节目不在本地节目单中，无法定位时间上紧邻的下一档")
-            return null
+            return null to null
         }
+        var nextByList: Episode? = null
         for (i in (curIdx + 1) until list.size) {
             val ep = list[i]
             if (ep.id == curId) continue
-            return ep
+            nextByList = ep
+            break
         }
-        return null
+        val curStart = list[curIdx].startTime
+        var nextByTime: Episode? = null
+        if (curStart > 0) {
+            for (ep in list) {
+                if (ep.id == curId) continue
+                if (ep.startTime <= curStart) continue
+                if (nextByTime == null || ep.startTime < nextByTime.startTime) nextByTime = ep
+            }
+        }
+        val nl = nextByList
+        val nt = nextByTime
+        val picked = when {
+            nt == null -> nl
+            nl == null -> nt
+            nt.startTime < nl.startTime -> nt
+            else -> nl
+        }
+        if (nl != null && nt != null && nl.id != nt.id) {
+            val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                .apply { timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai") }
+            writeNotifDetailLog("delayPlay: 紧邻目标校正——列表顺序=${nl.title}(${fmt.format(nl.startTime)}), " +
+                "时间紧邻=${nt.title}(${fmt.format(nt.startTime)}), 采用时间优先")
+        }
+        // 诊断快照：当前±3，用于定位列表缺档/乱序（下次复现可直接看出少哪一档）
+        try {
+            val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                .apply { timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai") }
+            val lo = (curIdx - 1).coerceAtLeast(0)
+            val hi = (curIdx + 3).coerceAtMost(list.size - 1)
+            val snap = (lo..hi).joinToString(" | ") { i ->
+                val ep = list[i]
+                val mark = if (i == curIdx) "*" else ""
+                "$mark${fmt.format(ep.startTime)}:${ep.title}(${ep.id})"
+            }
+            writePreCacheLog("DELAY-PLAY: 紧邻快照(listSize=${list.size}, curIdx=$curIdx): $snap")
+        } catch (_: Exception) {}
+        // 前档：时间紧邻目标在列表中的上一条（用于判定"喜欢→不喜欢"切换点）
+        val prev = if (picked != null) {
+            val pi = list.indexOfFirst { it.id == picked.id }
+            if (pi > 0) list[pi - 1] else null
+        } else null
+        return prev to picked
     }
 
     /**
@@ -10212,12 +10269,25 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private fun startDelayPlayIfNextDisliked(settings: AppSettings): Boolean {
         if (delayPlayActive) return false
         if (!settings.delayPlayNext5Min) return false
-        val ep = findNextAdjacentEpisode()
+        val pair = findAdjacentNextWithPrev()
+        val ep = pair.second
         if (!isDelayPlayCandidate(ep, settings)) {
             writeNotifDetailLog("delayPlay: 时间上紧邻的下一档 ${ep?.title}(${ep?.id}) 非延播目标（喜欢/无需预处理/无效），走正常连播")
             return false
         }
         val target = ep!!
+        // v3.2.114: 严格按"仅喜欢→不喜欢切换点"规则——前档也是不喜欢时（连续多个不喜欢）
+        // 当前档不是切换点，不延播，走正常连播（与预缓存切换点判定保持同一口径）。
+        val prevEp = pair.first
+        if (prevEp != null && prevEp.id != target.id) {
+            val prevDisliked = settings.isDisliked(prevEp.id) ||
+                settings.isDislikedByTitle(prevEp.stationId, prevEp.title)
+            if (prevDisliked) {
+                writeNotifDetailLog("delayPlay: 紧邻下一档 ${target.title}(${target.id}) 的前档 " +
+                    "${prevEp.title}(${prevEp.id}) 也是不喜欢，非切换点，不延播（走正常连播）")
+                return false
+            }
+        }
         delayPlayEpisodeId = target.id
         val delayName = try { extractCacheFileName(target.audioUrl) } catch (_: Exception) { null }
         // v3.2.107: 只有半档才登记为延播专用缓存；已有普通整档缓存直接复用、播完不删除
