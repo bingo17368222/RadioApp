@@ -2158,6 +2158,10 @@ class PlayerActivity : AppCompatActivity() {
                 val db = RadioDatabaseHelper.getInstance(this)
                 val fingerprintId = db.findFingerprintIdByDedupKey(segment.hitKey)
                 val programKey = buildProgramAnnotationKey(episode)
+                // v3.2.116: 节目播出日期取自 episode_info.date（该节目自己的播出日期），
+                // 不用标注动作时间 created_at 代替；查不到则记未知（写 NULL），避免与"当天"混淆。
+                val episodeDate = db.getEpisodeBroadcastDate(episodeId)
+                    ?: episode?.broadcastAt?.substringBefore("T")?.take(10)?.takeIf { it.isNotBlank() }
                 // 即时特征：起点端 + 完整小节目时再算终点端
                 val startFeat = ProgramBoundaryDetector.pointFeatures(pcmFile, startPt, head)
                 val endFeat = if (anchor == "both") ProgramBoundaryDetector.pointFeatures(pcmFile, endPt, head) else emptyMap()
@@ -2182,12 +2186,13 @@ class PlayerActivity : AppCompatActivity() {
                     featJson = featJson,
                     conf = conf,
                     createdAt = System.currentTimeMillis(),
+                    episodeDate = episodeDate,
                     deleted = false
                 )
                 val newId = db.insertSegmentAnnotation(annotation)
                 ProgramBoundaryDetector.log(
                     this,
-                    "标注写入: id=$newId episode=$episodeId src=$src anchor=$anchor 起点=${startPt}ms " +
+                    "标注写入: id=$newId episode=$episodeId 播出日期=${episodeDate ?: "未知"} src=$src anchor=$anchor 起点=${startPt}ms " +
                         "终点=${if (anchor == "start") "无(单点)" else "${endPt}ms"} fingerprintId=$fingerprintId " +
                         "programKey=$programKey conf=$conf 特征=$featJson for episode=$episodeId"
                 )

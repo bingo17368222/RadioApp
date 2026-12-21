@@ -95,7 +95,15 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.115</div>
+  <div class="version">v3.2.116</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.116</h3>
+    <ul>
+      <li>标注表新增「节目播出日期」：标记小节目开头/结尾/完整小节目时，写入该节目自己的播出日期（取自节目信息的 date），不再只有标注动作时间</li>
+      <li>数据库版本 22→23 自动迁移，旧标注按对应节目的播出日期回填；查不到日期的旧标注保持"未知"，不会误填成当天</li>
+      <li>标注写入日志同步带上播出日期，便于核验</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.115</h3>
     <ul>
@@ -130,7 +138,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.115.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.116.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

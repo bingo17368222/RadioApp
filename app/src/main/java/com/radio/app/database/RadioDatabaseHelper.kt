@@ -44,7 +44,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
 
     companion object {
         private const val DATABASE_NAME = "radio_app.db"
-        private const val DATABASE_VERSION = 22
+        private const val DATABASE_VERSION = 23
         private const val TABLE_PLAY_PROGRESS = "play_progress"
         private const val TABLE_TRANSCRIPTS = "transcripts"
         private const val TABLE_DISLIKED_EPISODES = "disliked_episodes"
@@ -66,7 +66,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // 字段：id / episode_id / fingerprint_id（关联 audio_fingerprints.id，不改该表）/
         // program_key（栏目+档位）/ start_ms / end_ms（可空，单点标注只有一端）/
         // anchor（start/end/both）/ src（menu_start/menu_end/menu_full）/ feat_json（标注时即时声学特征）/
-        // conf / created_at / deleted（软删除）
+        // conf / created_at（标注动作时间）/ episode_date（节目播出日期，v3.2.116）/ deleted（软删除）
         private const val CREATE_TABLE_SEGMENT_ANNOTATIONS =
             "CREATE TABLE IF NOT EXISTS $TABLE_SEGMENT_ANNOTATIONS (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
@@ -80,6 +80,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 "feat_json TEXT DEFAULT '', " +
                 "conf TEXT DEFAULT '', " +
                 "created_at INTEGER NOT NULL, " +
+                "episode_date TEXT, " +
                 "deleted INTEGER DEFAULT 0)"
 
         // 观察池默认容量上限
@@ -315,6 +316,25 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         if (oldVersion < 22) {
             db.execSQL(CREATE_TABLE_SEGMENT_ANNOTATIONS)
             try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_segment_annotations_episode ON $TABLE_SEGMENT_ANNOTATIONS(episode_id)") } catch (_: Exception) {}
+        }
+        // v3.2.116: 标注表加"节目播出日期"列（YYYY-MM-DD，取自 episode_info.date）。
+        // 模板学习后续按"≥2 个不同日期"设门槛，必须用节目自己的播出日期；
+        // created_at 只是标注动作时间，隔天补标往期节目会被误算成同一天。
+        // 历史记录用 episode_info 对应节目的播出日期回填；查不到日期的保留 NULL（可与"当天"区分，绝不填成当天）。
+        // 极老库的 <22 分支刚用最新 DDL 建表（已含该列），这里 ALTER 会失败，忽略即可。
+        if (oldVersion < 23) {
+            try { db.execSQL("ALTER TABLE $TABLE_SEGMENT_ANNOTATIONS ADD COLUMN episode_date TEXT") } catch (_: Exception) {}
+            try {
+                db.execSQL(
+                    "UPDATE $TABLE_SEGMENT_ANNOTATIONS SET episode_date = (" +
+                        "SELECT e.date FROM $TABLE_EPISODE_INFO e " +
+                        "WHERE e.episode_id = $TABLE_SEGMENT_ANNOTATIONS.episode_id) " +
+                        "WHERE episode_date IS NULL AND EXISTS (" +
+                        "SELECT 1 FROM $TABLE_EPISODE_INFO e " +
+                        "WHERE e.episode_id = $TABLE_SEGMENT_ANNOTATIONS.episode_id " +
+                        "AND e.date IS NOT NULL AND e.date <> '')"
+                )
+            } catch (_: Exception) {}
         }
     }
 
@@ -1107,6 +1127,23 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             return ep
         } catch (_: Exception) {
             return null
+        }
+    }
+
+    // v3.2.116: 取节目自己的播出日期（episode_info.date，YYYY-MM-DD）。
+    // 标注写入时用它落 episode_date，不能用标注动作时间 created_at 代替；
+    // 查不到（无该节目信息 / date 为空）返回 null，由调用方按"未知"处理。
+    fun getEpisodeBroadcastDate(episodeId: String): String? {
+        if (episodeId.isBlank()) return null
+        return try {
+            readableDatabase.query(
+                TABLE_EPISODE_INFO, arrayOf("date"), "episode_id = ?", arrayOf(episodeId),
+                null, null, null
+            ).use { c ->
+                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -2144,6 +2181,9 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 put("feat_json", annotation.featJson)
                 put("conf", annotation.conf)
                 put("created_at", if (annotation.createdAt > 0) annotation.createdAt else System.currentTimeMillis())
+                // v3.2.116: 节目播出日期（YYYY-MM-DD）；未知写 NULL，保持与"当天"可区分
+                val epDate = annotation.episodeDate?.takeIf { it.isNotBlank() }
+                if (epDate != null) put("episode_date", epDate) else putNull("episode_date")
                 put("deleted", if (annotation.deleted) 1 else 0)
             }
             db.insert(TABLE_SEGMENT_ANNOTATIONS, null, values)
@@ -2177,6 +2217,9 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                             featJson = c.getString(c.getColumnIndexOrThrow("feat_json")) ?: "",
                             conf = c.getString(c.getColumnIndexOrThrow("conf")) ?: "",
                             createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+                            episodeDate = c.getColumnIndexOrThrow("episode_date").let {
+                                if (c.isNull(it)) null else c.getString(it)?.takeIf { s -> s.isNotBlank() }
+                            },
                             deleted = c.getInt(c.getColumnIndexOrThrow("deleted")) != 0
                         )
                     )
@@ -2286,5 +2329,7 @@ data class SegmentAnnotation(
     val featJson: String = "",     // 标注时即时算出的声学特征（谷深/落差/通量/MFCC/近静音/数字静音孔）
     val conf: String = "",         // 特征给出的置信度（高/中/低）
     val createdAt: Long = System.currentTimeMillis(),
+    // v3.2.116: 节目播出日期（YYYY-MM-DD，来自 episode_info.date）；null=未知（不要用 created_at 代替）
+    val episodeDate: String? = null,
     val deleted: Boolean = false   // 软删除
 )
