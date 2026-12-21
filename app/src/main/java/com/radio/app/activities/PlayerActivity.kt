@@ -2059,16 +2059,19 @@ class PlayerActivity : AppCompatActivity() {
         // v3.2.77: 指纹去重key改为长按菜单项——有命中key时追加"复制指纹去重key"，
         // 点击复制完整key到剪贴板（列表行显示已退役）。
         // v3.2.111: 追加三个小节目边界标注项（开头/结尾/完整小节目），不改动原有菜单行为。
+        // v3.2.115: 追加"删除小节目标记"，用于撤销误点的小节目边界标注（只软删标注记录）。
         val hasHitKey = !segment.hitKey.isNullOrBlank()
         val options = if (hasHitKey) {
             arrayOf(
                 "标记为干货", "标记为水货", "添加为水分指纹", "复制指纹去重key",
-                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目"
+                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目",
+                "删除小节目标记"
             )
         } else {
             arrayOf(
                 "标记为干货", "标记为水货", "添加为水分指纹",
-                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目"
+                "标记为小节目开头", "标记为小节目结尾", "标记为完整小节目",
+                "删除小节目标记"
             )
         }
         // v3.2.73: 判水原因并入标题——setMessage 与 setItems 共存时菜单列表不显示
@@ -2119,6 +2122,7 @@ class PlayerActivity : AppCompatActivity() {
                     "标记为小节目开头" -> addProgramBoundaryAnnotation(segment, "start", "menu_start")
                     "标记为小节目结尾" -> addProgramBoundaryAnnotation(segment, "end", "menu_end")
                     "标记为完整小节目" -> addProgramBoundaryAnnotation(segment, "both", "menu_full")
+                    "删除小节目标记" -> confirmDeleteProgramBoundaryAnnotations(segment)
                 }
                 dialog.dismiss()
             }
@@ -2199,6 +2203,63 @@ class PlayerActivity : AppCompatActivity() {
                 ProgramBoundaryDetector.log(this, "标注写入异常: ${e.javaClass.simpleName}: ${e.message} src=$src anchor=$anchor for episode=$episodeId")
                 runOnUiThread {
                     Toast.makeText(this, "标注失败：${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * v3.2.115: 删除该片段对应的小节目边界标注（撤销误点的"标记为小节目开头/结尾/完整小节目"）。
+     * 只软删 segment_annotations 记录（沿用 softDeleteSegmentAnnotation），不动分段结果、不动指纹、不影响播放。
+     */
+    private fun confirmDeleteProgramBoundaryAnnotations(segment: VoiceSegment) {
+        val episodeId = currentEpisode?.id
+        if (episodeId.isNullOrBlank()) {
+            Toast.makeText(this, "无法获取节目ID，未删除标注", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val range = "${formatTime(segment.start.toInt())} - ${formatTime(segment.end.toInt())}"
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("删除小节目标记")
+            .setMessage("将删除片段 $range 的小节目开头/结尾/完整小节目标记。\n只删除标注记录，不影响分段结果与播放。")
+            .setPositiveButton("删除") { _, _ ->
+                deleteProgramBoundaryAnnotations(episodeId, segment)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** v3.2.115: 后台执行软删除（按片段起点+终点匹配该片段的标注记录），完成后 Toast 说明结果 */
+    private fun deleteProgramBoundaryAnnotations(episodeId: String, segment: VoiceSegment) {
+        Thread {
+            try {
+                val db = RadioDatabaseHelper.getInstance(this)
+                val targets = db.getSegmentAnnotations(episodeId).filter {
+                    it.startMs == segment.start && (it.endMs == null || it.endMs == segment.end)
+                }
+                var deletedCount = 0
+                for (annotation in targets) {
+                    if (db.softDeleteSegmentAnnotation(annotation.id)) deletedCount++
+                }
+                ProgramBoundaryDetector.log(
+                    this,
+                    "标注删除: episode=$episodeId 片段=${segment.start}-${segment.end}ms 命中=${targets.size} " +
+                        "已删=$deletedCount ids=${targets.joinToString(",") { it.id.toString() }}"
+                )
+                runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    when {
+                        targets.isEmpty() -> Toast.makeText(this, "该片段没有小节目标记", Toast.LENGTH_SHORT).show()
+                        deletedCount == targets.size -> Toast.makeText(this, "已删除该片段的 $deletedCount 条小节目标记", Toast.LENGTH_LONG).show()
+                        deletedCount > 0 -> Toast.makeText(this, "已删除 $deletedCount/${targets.size} 条小节目标记", Toast.LENGTH_LONG).show()
+                        else -> Toast.makeText(this, "小节目标记删除失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                ProgramBoundaryDetector.log(this, "标注删除异常: ${e.javaClass.simpleName}: ${e.message} for episode=$episodeId")
+                runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         }.start()
