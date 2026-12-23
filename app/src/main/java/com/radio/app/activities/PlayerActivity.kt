@@ -2144,10 +2144,14 @@ class PlayerActivity : AppCompatActivity() {
         }
         val startPt = segment.start
         val endPt = segment.end
+        // v3.2.117: Episode.duration 单位是秒（API 为 (endTime−beginTime)/1000，见 EpisodeApiService
+        // 的 generateSimpleSegments(duration * 1000) 与下方播放列表 duration/60 转分钟），
+        // measureHead 需要毫秒。旧代码直接把秒当毫秒传，日志出现 "player=7200ms"（少三个 0）。
+        val playerDurationMs = (episode?.duration ?: 0L) * 1000L
         val head = ProgramBoundaryDetector.measureHead(
             this,
             java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.pcm"),
-            episode?.duration ?: 0L,
+            playerDurationMs,
             java.io.File(com.radio.app.RadioApplication.getPcmCacheDir(this), "${episodeId}_full.info"),
             com.radio.app.utils.AudioSegmentAnalyzer.getCachedAudioFile(this, episodeId, episode?.audioUrl)
         )

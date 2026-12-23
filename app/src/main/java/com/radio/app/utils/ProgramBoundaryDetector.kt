@@ -99,6 +99,31 @@ object ProgramBoundaryDetector {
     /** 终点定位要求：谱通量/MFCC/RMS ≥Q97 */
     const val END_LOCATE_PERCENTILE = 97f
 
+    // 五、v3.2.117：HEAD 容器口径校验
+    /**
+     * 容器音轨跨度必须与播放器时长相差不超过该值，才认为"拿对了容器"。
+     * 根因（v3.2.116 实测 25 次）：11 次拿到的是 1 小时缓存容器，与 2 小时 PCM 比差值恒 ≈3600s，
+     * 被 coerceAtMost(1000) 伪装成 1000ms；另有 12 次容器跨度 4.95 小时，明显是取错文件。
+     */
+    private const val HEAD_CONTAINER_MATCH_TOL_MS = 5_000L
+    /** HEAD 采用值上限：超过说明不是"文件头提前量"，标超上限截断，不再当作实测值直接采用 */
+    private const val HEAD_MAX_MS = 1_000L
+
+    // 六、v3.2.117：数字静音孔事件的独立置信通道（不再走"够响"门槛）
+    /**
+     * 阈值依据（v3.2.116 真机日志 37 个孔事件实测分布）：
+     * 孔长 min=50ms / p50=160ms / max=1680ms；最低电平 max=-51.9dBFS / p50=-79.9dBFS / min=-120dBFS。
+     * 分档：长≥200ms 或 深≤-90dBFS → 高；长≥100ms 或 深≤-70dBFS → 中；其余（短浅孔）→ 低。
+     * 按此档位，37 个历史孔事件中 19 个判高、13 个判中、5 个判低（原先 35 个被判低吞掉）。
+     */
+    const val HOLE_HIGH_MS = 200
+    const val HOLE_HIGH_DBFS = -90f
+    const val HOLE_MEDIUM_MS = 100
+    const val HOLE_MEDIUM_DBFS = -70f
+
+    /** v3.2.117：sim 达到该值视为"位级完全一致"，需进一步甄别是否为静音/常量段的假相似 */
+    private const val SILENCE_SIM_SUSPECT = 0.999f
+
     /** 置信度（高/中/低）；低置信一律不切分 */
     enum class Confidence(val cn: String) {
         HIGH("高"), MEDIUM("中"), LOW("低")
@@ -150,13 +175,19 @@ object ProgramBoundaryDetector {
         val isUsable: Boolean get() = boundaryMs != null && confidence != Confidence.LOW
     }
 
-    /** 交叉互测结果；available=false 表示"测不出来"，绝不等于"相似度低" */
+    /**
+     * 交叉互测结果；available=false 表示"测不出来"，绝不等于"相似度低"。
+     * v3.2.117: silenceArtifact=true 表示"sim 很高但区域是静音/常量段自比"（假相似），
+     * 调用方不得据此判"同一素材连续"，应继续走声学判定。
+     */
     data class CrossTest(
         val atMs: Long,
         val scaleMs: Long,
         val sim: Float,
         val available: Boolean = true,
-        val failReason: String? = null
+        val failReason: String? = null,
+        val silenceArtifact: Boolean = false,
+        val artifactNote: String = ""
     )
 
     // =====================================================================
@@ -193,6 +224,9 @@ object ProgramBoundaryDetector {
      * 3) 容器不可读时退化用 .info 的 mp4DurationMs 对比 PCM 实长；
      * 4) 全都测不出时明确记 "HEAD不可测" 并按 0 处理，不再伪装成某个具体依据。
      * 绝不会返回任何固定常数。
+     *
+     * v3.2.117：第 2/3 步先校验"容器（或 info.mp4）时长 ≈ 播放器时长（±5s）"，
+     * 不符则记 "HEAD口径失配" 并回退下一级；原始值超上限时标"超上限截断"，不再当实测值采用。
      */
     fun measureHead(
         context: Context?,
@@ -213,6 +247,31 @@ object ProgramBoundaryDetector {
         val containerSpan = probeContainerAudioSpanMs(containerFile)
         val mp4DurationMs = infoFile?.let { readMp4DurationFromInfo(it) } ?: 0L
 
+        // v3.2.117: 容器口径校验——只有"容器音轨跨度 ≈ 播放器时长"才说明拿对了容器。
+        // 旧实现直接拿 1 小时缓存容器去比 2 小时 PCM（差值恒 ≈3600s），再被上限钳成 1000ms，
+        // 把"取错文件"伪装成实测值；另有一批容器跨度 4.95 小时（PCM 短 4.95h），同样无意义。
+        val containerOk = containerSpan != null &&
+            abs(containerSpan.second - playerDurationMs) <= HEAD_CONTAINER_MATCH_TOL_MS
+        val containerMismatch = containerSpan != null && !containerOk
+        if (containerMismatch) {
+            val span = containerSpan!!.second
+            log(
+                context,
+                "HEAD口径失配: 容器跨度=${span}ms 与播放器时长=${playerDurationMs}ms 差=${span - playerDurationMs}ms" +
+                    "(容差±${HEAD_CONTAINER_MATCH_TOL_MS}ms)，弃用该容器" +
+                    "(file=${containerFile?.name}, size=${(containerFile?.length() ?: 0L) / 1024}KB)，回退下一级"
+            )
+        }
+        // v3.2.117: info.mp4DurationMs 同样校验，避免"整秒取整/取错文件"被当成口径
+        val mp4Ok = mp4DurationMs > 0 && abs(mp4DurationMs - playerDurationMs) <= HEAD_CONTAINER_MATCH_TOL_MS
+        if (mp4DurationMs > 0 && !mp4Ok) {
+            log(
+                context,
+                "HEAD口径失配: info.mp4DurationMs=${mp4DurationMs}ms 与播放器时长=${playerDurationMs}ms " +
+                    "差=${mp4DurationMs - playerDurationMs}ms(容差±${HEAD_CONTAINER_MATCH_TOL_MS}ms)，弃用该字段"
+            )
+        }
+
         val raw: Long
         val method: String
         when {
@@ -220,26 +279,38 @@ object ProgramBoundaryDetector {
                 raw = fromInfo
                 method = "info文件字段"
             }
-            containerSpan != null -> {
-                val delta = pcmDurationMs - containerSpan.second
+            containerOk -> {
+                val delta = pcmDurationMs - containerSpan!!.second
                 raw = delta
                 method = "容器音轨对比(首样本PTS=${containerSpan.first}ms, 音轨跨度=${containerSpan.second}ms)"
             }
-            mp4DurationMs > 0 -> {
+            mp4Ok -> {
                 raw = pcmDurationMs - mp4DurationMs
                 method = "info.mp4DurationMs对比(mp4=${mp4DurationMs}ms)"
             }
             else -> {
                 raw = 0L
-                method = "HEAD不可测(无源容器且info无时长/偏移字段)，HEAD=0"
+                method = if (containerMismatch || mp4DurationMs > 0) {
+                    "HEAD口径失配(容器/info 时长与播放器时长不符)，HEAD=0"
+                } else {
+                    "HEAD不可测(无源容器且info无时长/偏移字段)，HEAD=0"
+                }
             }
         }
         // 为负说明 PCM 比参考音轨短（尾部缺失），不构成文件头提前量，按 0 处理；
-        // 上限 1000ms 防止误读异常文件导致整条时间轴被拉偏。
-        val headMs = if (method.startsWith("HEAD不可测")) 0L else if (raw < 0) 0L else raw.coerceAtMost(1000L)
+        // 超过上限说明测到的不是"文件头提前量"（多半还是容器口径错），标"超上限截断"，
+        // 不再让钳位值冒充实测值（v3.2.117）。
+        val overCap = raw > HEAD_MAX_MS
+        val headMs = when {
+            method.startsWith("HEAD不可测") || method.startsWith("HEAD口径失配") -> 0L
+            raw < 0 -> 0L
+            overCap -> HEAD_MAX_MS
+            else -> raw
+        }
         val resolvedMethod = when {
-            method.startsWith("HEAD不可测") -> method
+            method.startsWith("HEAD不可测") || method.startsWith("HEAD口径失配") -> method
             raw < 0 -> "$method，PCM短于参考音轨(尾部缺失)，HEAD=0"
+            overCap -> "$method，超上限(原始=${raw}ms>${HEAD_MAX_MS}ms)截断为${HEAD_MAX_MS}ms"
             else -> method
         }
         log(
@@ -709,7 +780,23 @@ object ProgramBoundaryDetector {
             .coerceIn(half, parsed.size - half)
         val before = arr.copyOfRange(centerIdx - half, centerIdx)
         val sim = ChromaprintExtractor.compareSliceRaw(arr, centerIdx, half, before)
-        return CrossTest(atMs, scaleMs, sim, true, null)
+        // v3.2.117: 位级完全一致（1.000）先甄别是不是"静音/常量段自比"。
+        // 静音段 chromaprint 输出恒定值，前后窗逐位相同 → sim=1.000，会被误判为"同一素材连续"，
+        // 从而阻止一次真实切分；同时也会让该尺度在起点三尺度投票里被当成"无过渡"丢掉。
+        var artifact = false
+        var note = ""
+        if (sim >= SILENCE_SIM_SUSPECT) {
+            val levels = readLevels(pcmFile, fromMs, toMs)
+            if (levels.dbfs.isNotEmpty()) {
+                val hole = detectDigitalSilenceHoles(levels).maxByOrNull { it.durationMs }
+                val near = detectNearSilenceSpans(levels).maxByOrNull { it.durationMs }
+                if (hole != null || near != null) {
+                    artifact = true
+                    note = "最长数字静音孔=${hole?.durationMs ?: 0}ms/最长近静音=${near?.durationMs ?: 0}ms"
+                }
+            }
+        }
+        return CrossTest(atMs, scaleMs, sim, true, null, artifact, note)
     }
 
     /** 同偏移交叉互测 ≥0.85 → 判为连续（禁止把"最佳指纹切换"当边界）；测不出来时记明原因 */
@@ -723,6 +810,14 @@ object ProgramBoundaryDetector {
         val t = crossTestSameOffset(pcmFile, atMs, scaleMs, headMs)
         if (!t.available) {
             log(context, "交叉互测不可用: at=${atMs}ms scale=${scaleMs}ms 原因=${t.failReason}，本次不作连续判定")
+            return false
+        }
+        if (t.silenceArtifact) {
+            log(
+                context,
+                "交叉互测: at=${atMs}ms scale=${scaleMs}ms sim=${"%.3f".format(t.sim)} 但区域含静音(${t.artifactNote})，" +
+                    "判为静音假相似，不作连续判定"
+            )
             return false
         }
         val continuous = t.sim >= CONTINUOUS_CROSS_SIM
@@ -774,6 +869,7 @@ object ProgramBoundaryDetector {
             context,
             "候选摘要(孔): 数字静音孔=${holes.size}个, 最长孔=${longestHole?.durationMs ?: 0L}ms@${longestHole?.startMs ?: -1L}ms, " +
                 "阈值≤${DIGITAL_SILENCE_DBFS}dBFS且孔长≥${MIN_HOLE_MS}ms(${FINE_WIN_MS}ms窗/${FINE_STEP_MS}ms步), " +
+                "孔定级依据: 长≥${HOLE_HIGH_MS}ms或最低≤${HOLE_HIGH_DBFS.toInt()}dBFS=高, 长≥${HOLE_MEDIUM_MS}ms或最低≤${HOLE_MEDIUM_DBFS.toInt()}dBFS=中(v3.2.117), " +
                 "区域=${fromFile}~${toFile}ms kind=$kind for episode=$episodeId"
         )
         log(
@@ -854,17 +950,40 @@ object ProgramBoundaryDetector {
                 }
                 var bestT = approxMs
                 var bestSim = 1f
+                var validCount = 0
+                var probeCount = 0
                 var t = lo
                 while (t <= hi) {
                     val sim = crossSimFromFrames(frames, regionStartFile, t + headMs, scale)
-                    if (sim > 0f && sim < bestSim) {
-                        bestSim = sim
-                        bestT = t
+                    probeCount++
+                    if (sim > 0f) {
+                        validCount++
+                        if (sim < bestSim) {
+                            bestSim = sim
+                            bestT = t
+                        }
                     }
                     t += 500L
                 }
+                // v3.2.117: 不再让"全程 1.000"伪装成"过渡 t / sim=1.000"。
+                // sim=1.000 有两种来路：① 该尺度整段都取不到有效样本（crossSimFromFrames 越界返回 0f，
+                // bestSim 保持初值 1f）；② 静音/常量段前后窗逐位相同。两者都必须与"有过渡"区分开。
+                when {
+                    validCount == 0 -> log(
+                        context,
+                        "起点: 尺度${scale / 1000}s 无有效互测样本(0/${probeCount}次探测越界)，本尺度不参与三尺度投票"
+                    )
+                    bestSim >= SILENCE_SIM_SUSPECT -> log(
+                        context,
+                        "起点: 尺度${scale / 1000}s 互测全程1.000(有效样本=${validCount})，" +
+                            "判为静音/常量段自比(假相似)，本尺度不计入过渡投票"
+                    )
+                    else -> log(
+                        context,
+                        "起点: 尺度${scale / 1000}s 过渡 t=${bestT}ms sim=${"%.3f".format(bestSim)} (有效样本=${validCount})"
+                    )
+                }
                 if (bestSim < CONTINUOUS_CROSS_SIM) scaleT.add(bestT to bestSim)
-                log(context, "起点: 尺度${scale / 1000}s 过渡 t=${bestT}ms sim=${"%.3f".format(bestSim)}")
             }
             if (scaleT.size < 2) {
                 return none(
@@ -891,12 +1010,18 @@ object ProgramBoundaryDetector {
             var eventMs: Long? = null
             var eventKind = ""
             var eventDrop = 0f
+            var isHoleEvent = false
+            var holeDurMs = 0
+            var holeMinDbfs = 0f
             // 事件优先级：数字静音孔 → 硬起音/谷（落差≥10dB）
             val holeNear = holes.filter {
                 abs(it.startMs - playerToFileMs(tVote, headMs)) <= START_TOLERANCE_MS + 500
             }.minByOrNull { abs(it.startMs - playerToFileMs(tVote, headMs)) }
             if (holeNear != null) {
                 eventMs = holeNear.startMs
+                isHoleEvent = true
+                holeDurMs = holeNear.durationMs.toInt()
+                holeMinDbfs = holeNear.minDbfs
                 eventKind = "数字静音孔(${holeNear.durationMs}ms, 最低${"%.1f".format(holeNear.minDbfs)}dBFS)"
             } else {
                 // 硬起音 / 谷：10ms 帧上找 前后 300ms 电平差
@@ -938,38 +1063,80 @@ object ProgramBoundaryDetector {
             val fluxVal = if (fluxIdx >= 0 && fluxIdx < fluxSeries.size) fluxSeries[fluxIdx] else 0f
             val levelVal = levels.dbfs[idx]
             val locateOk = fluxVal >= fluxThreshold || levelVal >= levelThreshold
-            val chosenPlayerMs = evMs - headMs
-
-            // 容差 ±3 秒
-            if (abs(chosenPlayerMs - approxMs) > START_TOLERANCE_MS) {
-                return none("切点${chosenPlayerMs}ms 超出±${START_TOLERANCE_MS}ms容差", context, "start", approxMs, episodeId)
-            }
+            var chosenPlayerMs = evMs - headMs
 
             val agreeing = scaleT.size
-            val confidence = when {
-                agreeing >= 3 && locateOk -> Confidence.HIGH
-                agreeing >= 2 && (locateOk || eventDrop >= START_DROP_DB) -> Confidence.MEDIUM
-                else -> Confidence.LOW
+            // v3.2.117: 数字静音孔走独立置信通道——孔是"静"，不能再用"电平/通量≥Q95(够响)"门槛，
+            // 否则 37 个孔事件里 35 个被判低置信吞掉。改按孔长 + 最低 dBFS 定级（阈值见常量注释）。
+            val holeConfBasis: String
+            val confidence = if (isHoleEvent) {
+                holeConfBasis = buildString {
+                    append("孔长${holeDurMs}ms/最低${"%.1f".format(holeMinDbfs)}dBFS")
+                    append("(≥${HOLE_HIGH_MS}ms或≤${HOLE_HIGH_DBFS.toInt()}dBFS=高, ≥${HOLE_MEDIUM_MS}ms或≤${HOLE_MEDIUM_DBFS.toInt()}dBFS=中)")
+                }
+                when {
+                    holeDurMs >= HOLE_HIGH_MS || holeMinDbfs <= HOLE_HIGH_DBFS -> Confidence.HIGH
+                    holeDurMs >= HOLE_MEDIUM_MS || holeMinDbfs <= HOLE_MEDIUM_DBFS -> Confidence.MEDIUM
+                    else -> Confidence.LOW
+                }
+            } else {
+                holeConfBasis = "谷/落差${"%.1f".format(eventDrop)}dB + Q${START_LOCATE_PERCENTILE.toInt()}定位"
+                when {
+                    agreeing >= 3 && locateOk -> Confidence.HIGH
+                    agreeing >= 2 && (locateOk || eventDrop >= START_DROP_DB) -> Confidence.MEDIUM
+                    else -> Confidence.LOW
+                }
             }
+
+            // 容差 ±3 秒
+            // v3.2.117: 超容差时先分清两件事——是"事件点被别的声学事件带偏"，还是"过渡点本身就离得远"。
+            // 前者改取三尺度过渡点 t（同为实测点，不猜、不放宽容差）；后者照旧 boundary=none 并把两个偏差写进日志。
+            val eventDevFromT = chosenPlayerMs - tVote
+            val tVoteDevFromApprox = tVote - approxMs
+            if (abs(chosenPlayerMs - approxMs) > START_TOLERANCE_MS) {
+                if (abs(tVote - approxMs) <= START_TOLERANCE_MS) {
+                    log(
+                        context,
+                        "起点: 事件点${chosenPlayerMs}ms 超±${START_TOLERANCE_MS}ms容差(与三尺度过渡点偏差=${eventDevFromT}ms)，" +
+                            "改取过渡点${tVote}ms(偏离端点=${tVoteDevFromApprox}ms，仍在容差内，仍为实测点) for episode=$episodeId"
+                    )
+                    chosenPlayerMs = tVote
+                } else {
+                    return none(
+                        "切点${chosenPlayerMs}ms 超出±${START_TOLERANCE_MS}ms容差" +
+                            "(三尺度过渡点=${tVote}ms 偏离=${tVoteDevFromApprox}ms，事件点与过渡点偏差=${eventDevFromT}ms，" +
+                            "两者都不在容差内)",
+                        context, "start", approxMs, episodeId
+                    )
+                }
+            }
+
             val features = linkedMapOf(
                 "scalesAgree" to agreeing.toString(),
                 "tVote" to tVote.toString(),
                 "eventKind" to eventKind,
                 "eventMs" to evMs.toString(),
+                "eventDevFromT" to eventDevFromT.toString(),
                 "locateFlux" to "%.3f".format(fluxVal),
                 "locateFluxQ95" to "%.3f".format(fluxThreshold),
                 "locateLevelDb" to "%.1f".format(levelVal),
                 "locateLevelQ95" to "%.1f".format(levelThreshold),
                 "locateOk" to locateOk.toString(),
                 "dropDb" to "%.1f".format(eventDrop),
+                "confBasis" to holeConfBasis,
                 "toleranceMs" to START_TOLERANCE_MS.toString()
             )
+            if (isHoleEvent) {
+                features["holeMs"] = holeDurMs.toString()
+                features["holeMinDbfs"] = "%.1f".format(holeMinDbfs)
+            }
             val decision = BoundaryDecision(
                 boundaryMs = if (confidence == Confidence.LOW) null else chosenPlayerMs,
                 confidence = confidence,
-                reason = "三尺度${agreeing}个一致 + $eventKind" + if (locateOk) " + Q${START_LOCATE_PERCENTILE.toInt()}定位" else "",
+                reason = "三尺度${agreeing}个一致 + $eventKind" +
+                    (if (isHoleEvent) " + 孔定级" else if (locateOk) " + Q${START_LOCATE_PERCENTILE.toInt()}定位" else ""),
                 features = features,
-                noneReason = if (confidence == Confidence.LOW) "置信度低，不切分" else null
+                noneReason = if (confidence == Confidence.LOW) "置信度低，不切分($holeConfBasis)" else null
             )
             log(context, "起点判定: approx=${approxMs}ms → ${if (decision.boundaryMs == null) "boundary=none(${decision.noneReason})" else "boundary=${decision.boundaryMs}ms"} 置信度=${confidence.cn} 原因=${decision.reason} 特征=$features for episode=$episodeId")
             return decision
@@ -1105,7 +1272,14 @@ object ProgramBoundaryDetector {
 
             val chosenPlayerMs = chosenFileMs - headMs
             if (abs(chosenPlayerMs - approxMs) > END_TOLERANCE_MS) {
-                return none("切点${chosenPlayerMs}ms 超出±${END_TOLERANCE_MS}ms容差", context, "end", approxMs, episodeId)
+                // v3.2.117: 把"最低点/近静音点 vs 端点"的偏差写进日志，便于复盘容差与定位口径
+                val nearDev = nearestSpan?.let { it.minAtMs - headMs - approxMs }
+                return none(
+                    "切点${chosenPlayerMs}ms 超出±${END_TOLERANCE_MS}ms容差(模式=${features["mode"]}，" +
+                        "最低点偏离=${chosenPlayerMs - approxMs}ms" +
+                        (if (nearDev != null) "，近静音最低点偏离=${nearDev}ms" else "") + ")",
+                    context, "end", approxMs, episodeId
+                )
             }
             val decision = BoundaryDecision(
                 boundaryMs = chosenPlayerMs,

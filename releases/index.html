@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.109 安装</title>
+<title>RadioApp v3.2.117 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,18 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.116</div>
+  <div class="version">v3.2.117</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.117</h3>
+    <ul>
+      <li>修复 HEAD 测量口径：容器音轨跨度与播放器时长相差超过 5 秒即判「口径失配」并回退下一级，不再把 1 小时缓存容器比 2 小时 PCM 得到的 ≈3600 秒差值钳成 1000ms 冒充实测值；超上限时日志标「超上限截断」</li>
+      <li>修复数字静音孔被判低置信：孔事件改走独立置信通道，按孔长与最低电平定级（≥200ms 或 ≤-90dBFS 判高，≥100ms 或 ≤-70dBFS 判中），不再要求「够响」才给置信度</li>
+      <li>精修里的交叉互测补齐 sim&lt;0.85 的实值日志（含比对的窗口区间），交叉互测真实分布从此可复原</li>
+      <li>起点切点超容差时区分两种原因：事件点被别的声学事件带偏 → 改取三尺度过渡点；过渡点本身离得远 → 仍判 boundary=none，两者偏差全部写进日志</li>
+      <li>交叉互测 sim=1.000 先甄别是否静音/常量段自比：含静音则判「静音假相似」，不再当成同一素材连续而阻止切分；三尺度日志也不再让「全程 1.000 / 无有效样本」伪装成过渡点</li>
+      <li>修复标注时 HEAD 的播放器时长传参单位错（节目时长以秒计，日志出现 player=7200ms），改为按毫秒传入</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.116</h3>
     <ul>
@@ -138,7 +149,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.116.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.117.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

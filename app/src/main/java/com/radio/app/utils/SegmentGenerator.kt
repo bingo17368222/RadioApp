@@ -1557,6 +1557,13 @@ object SegmentGenerator {
                     context,
                     "精修: junction=${junction}ms 交叉互测不可用(${cross.failReason})，本次不作连续判定，继续走声学判定 for episode=$episodeId"
                 )
+            } else if (cross.silenceArtifact) {
+                // v3.2.117: sim=1.000 但区域是静音/常量段自比 → 假相似，不得据此判"连续不切"
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)} 但区域含静音(${cross.artifactNote})，" +
+                        "判为静音假相似，不作连续判定，继续走声学判定 for episode=$episodeId"
+                )
             } else if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
                 ProgramBoundaryDetector.log(
                     context,
@@ -1565,6 +1572,15 @@ object SegmentGenerator {
                 )
                 skipped++
                 continue
+            } else {
+                // v3.2.117: 补上 sim<0.85 分支的实值日志（原实现静默，819 个样本无法复原分布）。
+                // 窗口口径与 crossTestSameOffset 一致：at±(scale+CROSS_TEST_MARGIN_MS)=at±12500ms，
+                // 前窗 [at-scale, at) 与后窗 [at, at+scale) 逐帧比位一致率。
+                ProgramBoundaryDetector.log(
+                    context,
+                    "精修: junction=${junction}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)}<${ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM}" +
+                        "(窗口=${junction - 12500}~${junction + 12500}ms, scale=10000ms) 判为真实过渡，继续走声学判定 for episode=$episodeId"
+                )
             }
 
             val decision = if (leftWater && !rightWater) {
@@ -5107,6 +5123,13 @@ object SegmentGenerator {
                         context,
                         "指纹切换守卫: 间隙${last.second}~${range.first}ms 交叉互测不可用(${cross.failReason})，" +
                             "本次不作连续判定，保留为待处理区 for episode=$episodeId"
+                    )
+                } else if (cross.silenceArtifact) {
+                    // v3.2.117: sim=1.000 但区域含静音/常量 → 静音假相似，不得据此合并两段
+                    writeFingerprintLog(
+                        context,
+                        "指纹切换守卫: 间隙${last.second}~${range.first}ms 同偏移交叉互测sim=${"%.3f".format(cross.sim)} " +
+                            "但区域含静音(${cross.artifactNote})，判为静音假相似，不作连续判定，保留为待处理区 for episode=$episodeId"
                     )
                 } else if (cross.sim >= ProgramBoundaryDetector.CONTINUOUS_CROSS_SIM) {
                     mergedByContinuity[mergedByContinuity.size - 1] = last.first to maxOf(last.second, range.second)
