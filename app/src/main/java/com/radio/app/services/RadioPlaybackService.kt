@@ -154,11 +154,65 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             if (fileName.isNullOrBlank()) return
             try {
                 val prefs = context.getSharedPreferences("delay_play_cache", Context.MODE_PRIVATE)
+                val cleared = mutableListOf<String>()
                 for (key in listOf("files", "full_files")) {
                     val set = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: continue
-                    if (set.remove(fileName)) prefs.edit().putStringSet(key, set).apply()
+                    if (set.remove(fileName)) {
+                        prefs.edit().putStringSet(key, set).apply()
+                        cleared.add(key)
+                    }
                 }
+                // v3.2.118: 补日志（静态方法拿不到 writePreCacheLog），事后能分清标记是谁清的
+                android.util.Log.i("RadioPlaybackService",
+                    "DELAY-PLAY: forget marks name=$fileName cleared=${cleared.ifEmpty { listOf("无") }.joinToString("+")} 原因=手动删除缓存")
             } catch (_: Exception) {}
+        }
+
+        // v3.2.118: 坏文件标记——下载写盘后校验 MP4 结构失败（如源文件缺 moov）即记一条，
+        // 名称 → "首次判定时间戳|原因"。有效期内预缓存/延播准备不再反复重下同一个坏文件，
+        // 节目单显示「缓存异常」；到期自动清除并允许重新尝试一次。
+        const val BAD_CACHE_PREFS = "bad_cache_files"
+        // 有效期 48 小时：实测源站坏档（sijiache_*_1900_2359.mp4 尾 8MB 内无 moov）是整批打包异常，
+        // 通常在数小时内被重新上传修好；30 分钟的预缓存黑名单太短会把 140MB 整档反复重下，
+        // 7 天又太久会一直挡住已修好的档，故取 2 天、留一次自然重试。
+        const val BAD_CACHE_TTL_MS = 48L * 60 * 60 * 1000
+
+        private fun badRaw(context: Context, fileName: String): String? = try {
+            context.getSharedPreferences(BAD_CACHE_PREFS, Context.MODE_PRIVATE).getString(fileName, null)
+        } catch (_: Exception) { null }
+
+        /** v3.2.118: 该缓存文件当前是否处于「坏文件」有效期内（节目单徽标与预缓存/延播准备共用同一口径）。 */
+        fun isBadCacheFile(context: Context, fileName: String?): Boolean {
+            if (fileName.isNullOrBlank()) return false
+            val raw = badRaw(context, fileName) ?: return false
+            val ts = raw.substringBefore('|').toLongOrNull() ?: return false
+            if (System.currentTimeMillis() - ts > BAD_CACHE_TTL_MS) {
+                // 到期自动清除，允许重新尝试一次
+                try {
+                    context.getSharedPreferences(BAD_CACHE_PREFS, Context.MODE_PRIVATE)
+                        .edit().remove(fileName).apply()
+                } catch (_: Exception) {}
+                return false
+            }
+            return true
+        }
+
+        /** v3.2.118: 坏文件判定原因（长按菜单/日志提示用）。 */
+        fun badCacheFileReason(context: Context, fileName: String?): String? {
+            if (fileName.isNullOrBlank()) return null
+            val raw = badRaw(context, fileName) ?: return null
+            return raw.substringAfter('|', "").ifBlank { null }
+        }
+
+        /** v3.2.118: 手动清除坏文件标记（长按「删除缓存」后立刻允许重试）。 */
+        fun clearBadCacheFileMark(context: Context, fileName: String?): Boolean {
+            if (fileName.isNullOrBlank()) return false
+            return try {
+                val prefs = context.getSharedPreferences(BAD_CACHE_PREFS, Context.MODE_PRIVATE)
+                val had = prefs.contains(fileName)
+                if (had) prefs.edit().remove(fileName).apply()
+                had
+            } catch (_: Exception) { false }
         }
 
         fun getLastEpisode(context: Context): Episode? {
@@ -1528,6 +1582,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     throw java.io.IOException("Download incomplete: $totalRead / $downloadTotalBytes bytes")
                 }
 
+                // v3.2.118: 后台（边下边播）整档下载同样先验证 MP4 结构；坏文件删除并记坏文件标记，
+                // 不写 files/full_files 缓存标记，节目单不再显示「已缓存」。
+                val mp4 = com.radio.app.utils.Mp4StructureValidator.validate(targetFile)
+                if (!mp4.ok) {
+                    writeServiceLog("notification", "cache: MP4 校验失败(后台下载) file=$fileName, 原因=${mp4.reason}, 已删除坏文件、不写缓存标记")
+                    writePreCacheLog("BAD-CACHE: 后台下载校验失败 file=$fileName, 原因=${mp4.reason}, size=${targetFile.length()}")
+                    try { targetFile.delete() } catch (_: Exception) {}
+                    recordBadCacheFile(fileName, mp4.reason)
+                    sendCacheStateChangedBroadcast()
+                    return@launch
+                }
+
                 downloadProgressPct = 100
                 downloadDoneBytes = downloadTotalBytes.coerceAtLeast(totalRead)
                 sendCacheUpdateBroadcast(totalRead, targetFile.absolutePath)
@@ -1674,6 +1740,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 return false
             }
 
+            // v3.2.118: 整档写盘后验证 MP4 结构；坏文件删除并记坏文件标记，避免被当成「已缓存」整档
+            val mp4 = com.radio.app.utils.Mp4StructureValidator.validate(targetFile)
+            if (!mp4.ok) {
+                Log.e(TAG, "downloadAudioFile: MP4 校验失败 file=${targetFile.name}, 原因=${mp4.reason}")
+                writePreCacheLog("BAD-CACHE: downloadAudioFile 校验失败 file=${targetFile.name}, 原因=${mp4.reason}")
+                writeServiceLog("notification", "cache: MP4 校验失败(downloadAudioFile) file=${targetFile.name}, 原因=${mp4.reason}, 已删除坏文件")
+                try { targetFile.delete() } catch (_: Exception) {}
+                recordBadCacheFile(targetFile.name, mp4.reason)
+                sendCacheStateChangedBroadcast()
+                return false
+            }
+
             val elapsedMs = System.currentTimeMillis() - downloadStartTime
             Log.i(TAG, "downloadAudioFile: downloaded ${targetFile.length()} bytes to ${targetFile.name} in ${elapsedMs}ms")
             writePreCacheLog("downloadAudioFile: success, file=${targetFile.name}, size=${targetFile.length()}, elapsed=${elapsedMs}ms")
@@ -1754,6 +1832,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             // v3.2.110: 顺带清理"已过期"的延播 5 分钟半档缓存（与容量清理同一次执行；
             // 放在早退判断之前，容量未超限时同样会清理，且不改动容量上限逻辑）。
             cleanupExpiredDelayPlayCaches()
+            // v3.2.118: 顺带清掉过期的坏文件标记（到期即允许重新尝试一次），并刷新节目单徽标
+            if (purgeExpiredBadCacheFiles() > 0) sendCacheStateChangedBroadcast()
             val settings = AppSettings.getInstance(this)
             val maxBytes = (settings.precacheCacheMaxSizeGb * 1024L * 1024L * 1024L).toLong()
             if (maxBytes <= 0) return
@@ -1767,6 +1847,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val sorted = files.sortedBy { it.lastModified() }
             var deleted = 0L
             var deletedCount = 0
+            // v3.2.118: 记录被删文件名，用于同步清延播标记与日志取证
+            val deletedNames = mutableListOf<String>()
             for (f in sorted) {
                 if (totalBytes - deleted <= maxBytes) break
                 if (f.name == currentFileName) continue
@@ -1775,10 +1857,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (f.delete()) {
                     deleted += len
                     deletedCount++
+                    deletedNames.add(f.name)
+                    // v3.2.118: 删文件必须同步清 delay_play_cache 的 files/full_files，
+                    // 否则 full_files 只增不减，会遮蔽后续同名半档，把「缓存 5 分钟」误判成「已缓存」
+                    forgetDelayPlayCacheMarks(this, f.name)
                 }
             }
             if (deletedCount > 0) {
-                writeServiceLog("notification", "cleanupPrecacheAudioCache: deleted $deletedCount files, freed ${deleted / 1024 / 1024}MB (remaining ${(totalBytes - deleted) / 1024 / 1024}MB, limit ${maxBytes / 1024 / 1024}MB)")
+                writeServiceLog("notification", "cleanupPrecacheAudioCache: deleted $deletedCount files, freed ${deleted / 1024 / 1024}MB (remaining ${(totalBytes - deleted) / 1024 / 1024}MB, limit ${maxBytes / 1024 / 1024}MB), names=${deletedNames.joinToString(",")}")
+                writePreCacheLog("cleanupPrecacheAudioCache: 容量清理删除 $deletedCount 个文件并同步清除延播标记, names=${deletedNames.joinToString(",")}")
+                sendCacheStateChangedBroadcast()
                 Log.d(TAG, "Pre-cache: cleanupPrecacheAudioCache deleted $deletedCount files")
             }
         } catch (_: Exception) {}
@@ -1950,6 +2038,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         var delayFirstOfDaySkipped = 0
         var delayAlreadyCached = 0
         var delayFailedSkipped = 0
+        var delayBadSkipped = 0  // v3.2.118: 切换点因坏文件标记跳过数
         var delayPrevNotCached = 0
         val delaySwitchDesc = mutableListOf<String>()
         val delayRemaining = mutableListOf<String>()
@@ -1989,6 +2078,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 }
                 if (f in cachedNames) {
                     delayAlreadyCached++
+                    continue
+                }
+                // v3.2.118: 坏文件标记有效期内不准备延播缓存（源文件结构损坏，下了也放不出来）
+                if (isBadCacheFile(this, f)) {
+                    delayBadSkipped++
+                    delayRemaining.add("${ep.title}(${ep.id})[坏文件标记有效期内]")
                     continue
                 }
                 if (isPreCacheFailedNow(f)) {
@@ -2039,6 +2134,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // 反复重试同一个不可下载的节目（precache.log 佐证：同一 NEXT 目标 2934 次、
         // 每 150ms 一轮、无任何下载推进，预缓存卡死且日志爆炸）。
         var skipFailed = 0
+        var skipBad = 0  // v3.2.118: 坏文件标记有效期内跳过数
 
         // 构建扫描顺序：近期节目在前，非近期节目在后
         val scanIndices = if (recentDateRange != null) {
@@ -2077,6 +2173,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             // v3.2.27-fix: 下载失败黑名单——失败过的目标直接跳过，让预缓存推进到下一个可下载节目
             // v3.2.68-fix: 改用带 TTL 的有效性判断（超时过期自动重试）
+            // v3.2.118: 坏文件标记（MP4 结构校验失败）有效期内同样跳过，避免反复重下 140MB 坏整档
+            if (isBadCacheFile(this, fileName)) {
+                skipBad++
+                continue
+            }
             if (isPreCacheFailedNow(fileName)) {
                 skipFailed++
                 continue
@@ -2090,7 +2191,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             if (neededCount >= targetCount) break
         }
-        writePreCacheLog("findPreCacheTarget: neededCount=$neededCount, futureCachedCount=$futureCachedCount, targetCount=$targetCount, skipped(disliked=$skipDisliked, noPreprocess=$skipNoPreprocess, invalidUrl=$skipInvalidUrl, failed=$skipFailed)")
+        writePreCacheLog("findPreCacheTarget: neededCount=$neededCount, futureCachedCount=$futureCachedCount, targetCount=$targetCount, skipped(disliked=$skipDisliked, noPreprocess=$skipNoPreprocess, invalidUrl=$skipInvalidUrl, failed=$skipFailed, badFile=$skipBad)")
         // v3.2.99: 延播专用缓存决策。A 部分下载不占普通名额（单独统计、日志分开记）；
         // D 整档下载（以及 A 失败回退整档产生的那一档）仍按普通缓存计入名额，
         // 用"窗口内已缓存 + 现存整档延播缓存 < targetCount"限制，避免免名额导致无限下整档。
@@ -2103,7 +2204,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
         } else {
             writePreCacheLog("DELAY-PLAY: 巡逻 disliked=$delayScanDisliked, 喜欢→不喜欢切换点=$delaySwitchCount, " +
-                    "当天首档跳过=$delayFirstOfDaySkipped, 切换点已缓存=$delayAlreadyCached, 切换点黑名单跳过=$delayFailedSkipped")
+                    "当天首档跳过=$delayFirstOfDaySkipped, 切换点已缓存=$delayAlreadyCached, 切换点黑名单跳过=$delayFailedSkipped, 切换点坏文件跳过=$delayBadSkipped")
             if (delaySwitchCount > 0) {
                 writePreCacheLog("DELAY-PLAY: 切换点明细(列出${delaySwitchDesc.size}个/共${delaySwitchCount}个): ${delaySwitchDesc.joinToString(" | ")}")
             } else {
@@ -3755,6 +3856,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         val episodesDir = com.radio.app.RadioApplication.getEpisodesCacheDir(this@RadioPlaybackService)
         if (!episodesDir.exists()) episodesDir.mkdirs()
         val targetFile = File(episodesDir, fileName)
+        // v3.2.118: 坏文件标记有效期内直接跳过，不反复重下（到期自动失效，恢复尝试一次）
+        if (isBadCacheFile(this, fileName)) {
+            writePreCacheLog("downloadPreCacheEpisode: 跳过坏文件(标记有效期内) file=$fileName, 原因=${badCacheFileReason(this, fileName) ?: "未知"}")
+            isPrecaching = false
+            Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+            return
+        }
         if (targetFile.exists() && targetFile.length() > 1024) {
             Log.d(TAG, "Pre-cache: already exists: ${episode.title} ($fileName)")
             // Already cached, release guard and schedule next pre-cache check
@@ -3825,6 +3933,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (expectedSize > 0 && totalRead < expectedSize * 0.99) {
                     throw java.io.IOException("Pre-cache download incomplete: $totalRead / $expectedSize bytes")
                 }
+
+                // v3.2.118: 整档写盘后先验证 MP4 结构（能定位 moov + 能解析时长 + 至少一条音频轨）。
+                // 校验不过按下载失败处理：删坏文件、不写 files/full_files 标记、不计数、记坏文件标记。
+                val mp4 = com.radio.app.utils.Mp4StructureValidator.validate(targetFile)
+                if (!mp4.ok) {
+                    writePreCacheLog("downloadPreCacheEpisode: MP4 校验失败→判下载失败 file=$fileName, 原因=${mp4.reason}, size=${targetFile.length()}")
+                    writeServiceLog("notification", "cache: MP4 校验失败 file=$fileName, 原因=${mp4.reason}, 已删除坏文件、不写缓存标记")
+                    try { targetFile.delete() } catch (_: Exception) {}
+                    recordBadCacheFile(fileName, mp4.reason)
+                    markPreCacheFailed(fileName, episode)
+                    sendCacheStateChangedBroadcast()
+                    isPrecaching = false
+                    Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+                    return@launch
+                }
+                writePreCacheLog("downloadPreCacheEpisode: MP4 校验通过 file=$fileName, 时长=${mp4.durationMs / 1000}s, moov在尾=${mp4.moovAtEnd}")
 
                 Log.d(TAG, "Pre-cache: downloaded ${targetFile.length()} bytes to ${targetFile.name}")
                 // 预缓存下载成功，递增计数，记录文件名
@@ -9967,12 +10091,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) {}
     }
 
-    private fun unmarkDelayPlayCacheFile(fileName: String?) {
+    // v3.2.118: 补日志——原来移除标记不留痕，事后分不清是"整档覆盖""播完删除"还是"容量清理"清的
+    private fun unmarkDelayPlayCacheFile(fileName: String?, reason: String = "") {
         if (fileName.isNullOrBlank()) return
         try {
             val prefs = delayPlayCachePrefs()
             val files = prefs.getStringSet("files", emptySet())?.toMutableSet() ?: mutableSetOf()
-            if (files.remove(fileName)) prefs.edit().putStringSet("files", files).apply()
+            val removed = files.remove(fileName)
+            if (removed) prefs.edit().putStringSet("files", files).apply()
+            writePreCacheLog("DELAY-PLAY: unmark files name=$fileName removed=$removed 原因=${reason.ifBlank { "未标注" }}, 剩余=${files.size}")
         } catch (_: Exception) {}
     }
 
@@ -9981,6 +10108,42 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         return try {
             delayPlayCachePrefs().getStringSet("files", emptySet())?.contains(fileName) == true
         } catch (_: Exception) { false }
+    }
+
+    // v3.2.118: 记录「坏文件」（源文件结构损坏，下载校验不通过）。首次判定时间只记一次，
+    // 重复失败不会把时间往后推，保证 48 小时后一定能重新尝试。
+    private fun recordBadCacheFile(fileName: String?, reason: String) {
+        if (fileName.isNullOrBlank()) return
+        var firstTs = System.currentTimeMillis()
+        try {
+            val prefs = getSharedPreferences(BAD_CACHE_PREFS, MODE_PRIVATE)
+            firstTs = prefs.getString(fileName, null)?.substringBefore('|')?.toLongOrNull()
+                ?: System.currentTimeMillis()
+            prefs.edit().putString(fileName, "$firstTs|$reason").apply()
+        } catch (_: Exception) {}
+        val tsDesc = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(firstTs))
+        writePreCacheLog("BAD-CACHE: 记录坏文件 file=$fileName, 首次判定=$tsDesc, 原因=$reason, " +
+                "有效期=${BAD_CACHE_TTL_MS / 3_600_000}h")
+        writeServiceLog("notification", "BAD-CACHE: 记录坏文件 file=$fileName, 原因=$reason" +
+                "（有效期内不再重下，节目单显示「缓存异常」）")
+    }
+
+    /** v3.2.118: 清理过期的坏文件标记（到期即允许重新尝试一次），返回清除条数。 */
+    private fun purgeExpiredBadCacheFiles(): Int {
+        return try {
+            val prefs = getSharedPreferences(BAD_CACHE_PREFS, MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            var removed = 0
+            for ((k, v) in prefs.all.toMap()) {
+                val ts = (v as? String)?.substringBefore('|')?.toLongOrNull() ?: 0L
+                if (now - ts > BAD_CACHE_TTL_MS) {
+                    prefs.edit().remove(k).apply()
+                    removed++
+                    writePreCacheLog("BAD-CACHE: 标记到期清除 file=$k（允许重新尝试一次）")
+                }
+            }
+            removed
+        } catch (_: Exception) { 0 }
     }
 
     /** v3.2.107: 现有缓存是否为"只下前 5 分钟"的半档（已打标，或体积明显小于整档；无文件视为半档）。 */
@@ -10001,7 +10164,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      */
     private fun clearPartialMarkAfterFullDownload(fileName: String, source: String) {
         if (!isDelayPlayCacheFile(fileName)) return
-        unmarkDelayPlayCacheFile(fileName)
+        unmarkDelayPlayCacheFile(fileName, "整档覆盖半档 source=$source")
         writeServiceLog("notification", "cache: 整档下载完成，$fileName 由 5 分钟半档改判为整档（$source），节目单改显已缓存")
         writePreCacheLog("CACHE: 整档覆盖半档 file=$fileName, source=$source, 已移除 5 分钟标记（普通整档不写入整档延播集合）")
         sendCacheStateChangedBroadcast()
@@ -10018,12 +10181,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (_: Exception) {}
     }
 
-    private fun unmarkDelayPlayFullCacheFile(fileName: String?) {
+    private fun unmarkDelayPlayFullCacheFile(fileName: String?, reason: String = "") {
         if (fileName.isNullOrBlank()) return
         try {
             val prefs = delayPlayCachePrefs()
             val files = prefs.getStringSet("full_files", emptySet())?.toMutableSet() ?: mutableSetOf()
-            if (files.remove(fileName)) prefs.edit().putStringSet("full_files", files).apply()
+            val removed = files.remove(fileName)
+            if (removed) prefs.edit().putStringSet("full_files", files).apply()
+            writePreCacheLog("DELAY-PLAY: unmark full_files name=$fileName removed=$removed 原因=${reason.ifBlank { "未标注" }}, 剩余=${files.size}")
         } catch (_: Exception) {}
     }
 
@@ -10054,7 +10219,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (!isDelayPlayCacheFile(fname)) {
             writeServiceLog("notification", "delayPlay: $fname 不是延播专用缓存（普通整档），保留文件不删除，仅清理延播状态")
             writeNotifDetailLog("delayPlay: 释放延播缓存跳过删除（非延播专用）$fname")
-            unmarkDelayPlayFullCacheFile(fname)
+            unmarkDelayPlayFullCacheFile(fname, "延播结束(非延播专用，保留文件)")
             delayPlayCacheFileName = null
             sendCacheStateChangedBroadcast()
             return
@@ -10067,9 +10232,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         } catch (e: Exception) {
             writeServiceLog("notification", "delayPlay: 删除延播缓存失败 ${e.message}")
         }
-        unmarkDelayPlayCacheFile(fname)
+        unmarkDelayPlayCacheFile(fname, "延播结束删除文件")
         // v3.2.99: 同时清除整档延播缓存标记，播放完即释放该档占用的名额
-        unmarkDelayPlayFullCacheFile(fname)
+        unmarkDelayPlayFullCacheFile(fname, "延播结束释放名额")
         delayPlayCacheFileName = null
         // v3.2.106: 缓存已删除，通知节目单把"缓存 5 分钟"恢复为未缓存
         sendCacheStateChangedBroadcast()
@@ -10526,8 +10691,16 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         if (!delayTestActive) return
         delayTestFile = file
         delayPlayEpisodeId = target.id
-        delayPlayCacheFileName = file.name
-        markDelayPlayCacheFile(file.name)
+        // v3.2.118: 只有「半档」才登记延播专用缓存；复用的普通整档不标记、测试结束也不删除。
+        // v3.2.107 的「整档保留」修复此前漏了测试路径：这里无条件打标，导致复用整档在
+        // finishDelayPlayTest → releaseDelayPlayCache 时被当成 5 分钟专用缓存删掉。
+        if (isDelayPlayPartialCacheForEpisode(target, file.name)) {
+            delayPlayCacheFileName = file.name
+            markDelayPlayCacheFile(file.name)
+        } else {
+            delayPlayCacheFileName = null
+            writeDelayTestLog("CACHE: 复用普通整档缓存 file=${file.name}，不标记延播专用、测试结束不删除")
+        }
         // v3.2.102: 播放开始才起算实际耗时，seek 基准清零（下载耗时不计入播放一致性判定）
         delayTestStartAtMs = System.currentTimeMillis()
         delayTestPrevPosMs = -1L

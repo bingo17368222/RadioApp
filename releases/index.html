@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.117 安装</title>
+<title>RadioApp v3.2.118 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,19 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.117</div>
+  <div class="version">v3.2.118</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.118</h3>
+    <ul>
+      <li>新增下载后 MP4 结构校验：整档写盘后必须先能定位 moov、解析出时长、至少一条音频轨，才允许写缓存标记；校验不过按下载失败处理（删坏文件、不写标记、不计名额），不再出现「显示已缓存但根本放不出来」</li>
+      <li>新增坏文件标记：源文件结构损坏（如 19:00–23:59 档尾部 8MB 内没有 moov）时记一条带首次判定时间与原因的记录，48 小时内预缓存/延播准备不再反复重下同一个坏文件；到期自动清除并允许重新尝试一次</li>
+      <li>节目单新增第三态徽标「缓存异常」（红色）：优先级高于「已缓存 / 缓存 5 分钟」，且与文件是否还在解耦——文件已删但标记仍在有效期内同样显示，便于区分「源文件坏了」和「没下」</li>
+      <li>长按「删除缓存」在坏文件态下也能清除坏文件标记，删完立刻允许重新下载</li>
+      <li>修复：容量清理删除缓存文件后未同步清除延播标记，导致 full_files 只增不减、遮蔽后续同名半档</li>
+      <li>修复：延播标记的移除操作补日志（标记名、是否真移除、原因、剩余条数），事后可分辨是谁清的</li>
+      <li>修复：设置页「立即测试延播」无条件打延播专用标记，导致复用的普通整档在测试结束时被当成 5 分钟缓存删除</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.117</h3>
     <ul>
@@ -149,7 +161,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.117.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.118.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

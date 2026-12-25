@@ -189,7 +189,16 @@ class EpisodeAdapter(
         // [v2.1.1] Use centralized cache dir from RadioApplication
         val cacheFile = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(ctx), cacheFileName)
         val isCached = cacheFile.exists() && cacheFile.length() > 1024
-        if (isCached) {
+        // v3.2.118: 第三态「缓存异常」——源文件结构损坏（缺 moov 等）已被判坏。
+        // 与文件存在性解耦：文件可能已被删除腾空间，只要坏文件标记仍在有效期内就显示这一态；
+        // 优先级高于「已缓存 / 缓存 5 分钟」——那个文件根本放不出来，不能再给用户"已备好"的错觉。
+        val isBadCache = com.radio.app.services.RadioPlaybackService
+            .isBadCacheFile(ctx, cacheFileName)
+        if (isBadCache) {
+            holder.tvCachedIndicator.text = "缓存异常"
+            holder.tvCachedIndicator.setTextColor(Color.parseColor("#F44336"))
+            holder.tvCachedIndicator.visibility = View.VISIBLE
+        } else if (isCached) {
             // v3.2.106: 延播"只下载前 5 分钟"的缓存单独显示"缓存 5 分钟"，与整档"已缓存"区分
             val isPartialDelayCache = com.radio.app.services.RadioPlaybackService
                 .isDelayPlayPartialCacheFile(ctx, cacheFileName)

@@ -615,6 +615,9 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         }
         val audioCacheFile = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(requireContext()), audioFileName)
         val hasCachedAudio = audioCacheFile.exists() && audioCacheFile.length() > 1024
+        // v3.2.118: 坏文件态——坏文件本体会被删掉腾空间，标记仍在有效期内也要能在这里清掉（立刻允许重试）
+        val isBadCache = com.radio.app.services.RadioPlaybackService
+            .isBadCacheFile(requireContext(), audioFileName)
 
         val options = mutableListOf<String>()
         // Option 0: Toggle dislike
@@ -622,7 +625,8 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         // Option 1: Delete subtitles (only if exists)
         if (hasSubtitles) options.add("删除字幕")
         // v2.4.85: Delete cached audio (only if cached)
-        if (hasCachedAudio) options.add("删除缓存")
+        // v3.2.118: 坏文件态下即使文件已删也要给这一项，用来清掉坏文件标记
+        if (hasCachedAudio || isBadCache) options.add("删除缓存")
         // v3.1.245: Delete all segments (only if episode has segments)
         if (hasSegments) options.add("删除分段")
         // Option: Toggle no-preprocess
@@ -657,6 +661,7 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                     "删除缓存" -> {
                         // v2.4.85: Delete cached audio + subtitles + PCM
                         try {
+                            val deletedSizeMb = if (audioCacheFile.exists()) audioCacheFile.length() / 1024 / 1024 else 0L
                             // Delete audio cache
                             if (audioCacheFile.exists()) {
                                 audioCacheFile.delete()
@@ -664,6 +669,9 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             // v3.2.106: 同步清掉延播缓存标记，避免"缓存 5 分钟"标记残留
                             com.radio.app.services.RadioPlaybackService
                                 .forgetDelayPlayCacheMarks(requireContext(), audioCacheFile.name)
+                            // v3.2.118: 坏文件标记一并清掉——删完立刻允许重新下载/预缓存
+                            val badCleared = com.radio.app.services.RadioPlaybackService
+                                .clearBadCacheFileMark(requireContext(), audioCacheFile.name)
                             // Delete subtitles
                             dbHelper.deleteTranscriptsByEpisode(episode.id)
                             // Delete PCM files
@@ -676,7 +684,10 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             if (chunkPcm.exists()) chunkPcm.delete()
                             // Reset subtitle complete status
                             dbHelper.resetSubtitlesComplete(episode.id)
-                            Toast.makeText(context, "已删除缓存(${audioCacheFile.length() / 1024 / 1024}MB)", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context,
+                                if (badCleared) "已删除缓存(${deletedSizeMb}MB)并清除坏文件标记，可重新下载"
+                                else "已删除缓存(${deletedSizeMb}MB)",
+                                Toast.LENGTH_SHORT).show()
                         } catch (e: Exception) {
                             Toast.makeText(context, "删除缓存失败: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
