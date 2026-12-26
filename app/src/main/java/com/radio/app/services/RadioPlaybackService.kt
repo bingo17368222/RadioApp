@@ -113,6 +113,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.102: 测试按钮长按 = 强制删除目标缓存并重新走一次 A 下载
         const val EXTRA_DELAY_TEST_FORCE = "delay_test_force_redownload"
 
+        // v3.2.120: 节目列表长按菜单「立即缓存此节目」——用户主动操作，走既有整档下载路径
+        const val ACTION_CACHE_EPISODE_NOW = "com.radio.app.CACHE_EPISODE_NOW"
+        const val EXTRA_EPISODE_JSON = "episode_json"
+
         val pcmPregenCancelFlags: MutableMap<String, Boolean> = ConcurrentHashMap()
 
         // v3.1.262: PCM生成失败时间戳缓存（key=episodeId → 最近一次PCM生成失败时间）。
@@ -3850,10 +3854,71 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
     }
 
-    private fun downloadPreCacheEpisode(episode: Episode, delayKind: DelayCacheKind = DelayCacheKind.NONE) {
+    // v3.2.120: 长按菜单「立即缓存此节目」的结果提示（服务侧统一弹 Toast，启动/完成/失败都走这里）
+    private fun showManualCacheToast(msg: String) {
+        Handler(Looper.getMainLooper()).post {
+            try {
+                android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * v3.2.120: 用户主动「立即缓存此节目」——直接复用预缓存的整档下载路径
+     * （downloadPreCacheEpisode：MP4 结构校验、写缓存标记、ACTION_CACHE_STATE_CHANGED 刷新徽标全沿用），
+     * 区别只在于：不受「只在 WiFi 下载」与预缓存名额/顺序限制；坏文件标记有效期内允许本次手动重试
+     * （先清标记，失败仍按原有逻辑重新记标记）。
+     */
+    private fun cacheEpisodeNow(episodeJson: String?, waitedSec: Int = 0) {
+        val episode = try {
+            if (episodeJson.isNullOrBlank()) null
+            else com.google.gson.Gson().fromJson(episodeJson, Episode::class.java)
+        } catch (_: Exception) { null }
+        if (episode == null || episode.audioUrl.isNullOrBlank()) {
+            showManualCacheToast("缓存失败：节目信息无效")
+            writeServiceLog("notification", "MANUAL-CACHE: 失败 原因=节目信息无效(无音频地址)")
+            return
+        }
+        // 预缓存正在下载时不并发写缓存目录（两个写入者会互相截断）：等它本轮结束，最多等 60 秒
+        if (isPrecaching && waitedSec < 60) {
+            if (waitedSec == 0) {
+                showManualCacheToast("正在等预缓存本轮结束，随后开始缓存：${episode.title}")
+                writeServiceLog("notification", "MANUAL-CACHE: 等待 ep=${episode.id} 原因=预缓存下载中, 每秒重试最多60s")
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ cacheEpisodeNow(episodeJson, waitedSec + 1) }, 1_000)
+            return
+        }
+        val fileName = extractCacheFileName(episode.audioUrl)
+        val episodesDir = com.radio.app.RadioApplication.getEpisodesCacheDir(this)
+        if (!episodesDir.exists()) episodesDir.mkdirs()
+        val targetFile = File(episodesDir, fileName)
+        // 用户主动重试：清掉坏文件标记（连同残留文件），失败时由下载路径按原有逻辑重新记标记
+        val badReason = if (isBadCacheFile(this, fileName)) badCacheFileReason(this, fileName) ?: "未知" else null
+        if (badReason != null) {
+            clearBadCacheFileMark(this, fileName)
+            try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+            writeServiceLog("notification", "MANUAL-CACHE: 清除坏文件标记(手动重试) ep=${episode.id} file=$fileName, 原判定原因=$badReason")
+        }
+        if (targetFile.exists() && targetFile.length() > 1024) {
+            showManualCacheToast("已缓存，无需下载：${episode.title}")
+            writeServiceLog("notification", "MANUAL-CACHE: 跳过 ep=${episode.id} file=$fileName size=${targetFile.length()}, 原因=已缓存")
+            return
+        }
+        writeServiceLog("notification", "MANUAL-CACHE: 开始 ep=${episode.id} title=${episode.title} file=$fileName " +
+            "触发=长按菜单立即缓存(不受WiFi/名额/顺序限制), 清除坏文件标记=${badReason != null}, url=${episode.audioUrl}")
+        showManualCacheToast("开始缓存：${episode.title}")
+        downloadPreCacheEpisode(episode, DelayCacheKind.NONE, manual = true)
+    }
+
+    private fun downloadPreCacheEpisode(episode: Episode, delayKind: DelayCacheKind = DelayCacheKind.NONE,
+                                        manual: Boolean = false) {
         val url = episode.audioUrl
         if (url == null || url.isBlank() || !url.startsWith("http")) {
             Log.w(TAG, "Pre-cache: invalid URL for ${episode.title}, skipping: $url")
+            if (manual) {
+                showManualCacheToast("缓存失败：音频地址无效")
+                writeServiceLog("notification", "MANUAL-CACHE: 失败 ep=${episode.id} 原因=音频地址无效 url=$url")
+            }
             markPreCacheFailed(extractCacheFileName(url ?: ""), episode)
             isPrecaching = false
             Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
@@ -3867,12 +3932,20 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.118: 坏文件标记有效期内直接跳过，不反复重下（到期自动失效，恢复尝试一次）
         if (isBadCacheFile(this, fileName)) {
             writePreCacheLog("downloadPreCacheEpisode: 跳过坏文件(标记有效期内) file=$fileName, 原因=${badCacheFileReason(this, fileName) ?: "未知"}")
+            if (manual) {
+                showManualCacheToast("缓存失败：该节目仍在坏文件标记期内")
+                writeServiceLog("notification", "MANUAL-CACHE: 失败 ep=${episode.id} file=$fileName 原因=坏文件标记仍有效")
+            }
             isPrecaching = false
             Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
             return
         }
         if (targetFile.exists() && targetFile.length() > 1024) {
             Log.d(TAG, "Pre-cache: already exists: ${episode.title} ($fileName)")
+            if (manual) {
+                showManualCacheToast("已缓存，无需下载：${episode.title}")
+                writeServiceLog("notification", "MANUAL-CACHE: 跳过 ep=${episode.id} file=$fileName 原因=已缓存")
+            }
             // Already cached, release guard and schedule next pre-cache check
             isPrecaching = false
             Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
@@ -3916,6 +3989,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 connection.connect()
                 if (connection.responseCode != 200) {
                     Log.e(TAG, "Pre-cache download failed: HTTP ${connection.responseCode} for $fileName")
+                    if (manual) {
+                        showManualCacheToast("缓存失败：服务器返回 HTTP ${connection.responseCode}")
+                        writeServiceLog("notification", "MANUAL-CACHE: 失败 ep=${episode.id} file=$fileName 原因=HTTP ${connection.responseCode}")
+                    }
                     // v3.2.27-fix: 失败目标进黑名单 + 延迟续链，避免立即重试同一目标死循环
                     markPreCacheFailed(fileName, episode)
                     // Download failed, release guard and schedule next pre-cache check
@@ -3950,6 +4027,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     writeServiceLog("notification", "cache: MP4 校验失败 file=$fileName, 原因=${mp4.reason}, 已删除坏文件、不写缓存标记")
                     try { targetFile.delete() } catch (_: Exception) {}
                     recordBadCacheFile(fileName, mp4.reason)
+                    if (manual) {
+                        showManualCacheToast("缓存失败：音频结构校验不通过（${mp4.reason}）")
+                        writeServiceLog("notification", "MANUAL-CACHE: 失败 ep=${episode.id} file=$fileName 原因=MP4结构校验失败(${mp4.reason}), 已重新记坏文件标记")
+                    }
                     markPreCacheFailed(fileName, episode)
                     sendCacheStateChangedBroadcast()
                     isPrecaching = false
@@ -3967,6 +4048,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     precacheCompletedFileNames.add(fileName)
                 }
                 writeServiceLog("notification", "downloadPreCacheEpisode: SUCCESS, file=$fileName, count=$precacheCompletedCount")
+                if (manual) {
+                    showManualCacheToast("缓存完成：${episode.title}（${targetFile.length() / 1024 / 1024}MB）")
+                    writeServiceLog("notification", "MANUAL-CACHE: 完成 ep=${episode.id} file=$fileName size=${targetFile.length()} " +
+                        "时长=${mp4.durationMs / 1000}s, MP4校验通过(moov在尾=${mp4.moovAtEnd})")
+                }
                 // v3.2.107: 整档文件已覆盖同名 5 分钟半档 → 移除延播半档标记，节目单改显"已缓存"
                 clearPartialMarkAfterFullDownload(fileName, "precache")
                 // v3.2.99: 延播目标整档下载完成（D 整档，或 A 部分下载失败回退的整档）——
@@ -4009,6 +4095,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
             } catch (e: Exception) {
                 Log.e(TAG, "Pre-cache download error: ${e.message}")
+                if (manual) {
+                    showManualCacheToast("缓存失败：${e.message ?: e.javaClass.simpleName}")
+                    writeServiceLog("notification", "MANUAL-CACHE: 失败 ep=${episode.id} file=$fileName " +
+                        "原因=${e.javaClass.simpleName}: ${e.message}")
+                }
                 // 删除不完整的文件
                 if (targetFile.exists()) {
                     writeServiceLog("notification", "DELETING file: ${targetFile.absolutePath}, size=${targetFile.length()} (pre-cache download error)")
@@ -7047,6 +7138,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 // v3.2.102: 长按按钮 = 强制删除目标缓存并重新下载（验证 A 下载链路）
                 ACTION_DELAY_TEST -> startDelayPlayTest(intent.getBooleanExtra(EXTRA_DELAY_TEST_FORCE, false))
                 ACTION_DELAY_TEST_STOP -> stopDelayPlayTest()
+                // v3.2.120: 长按菜单「立即缓存此节目」
+                ACTION_CACHE_EPISODE_NOW -> cacheEpisodeNow(intent.getStringExtra(EXTRA_EPISODE_JSON))
             }
         }
         return START_STICKY

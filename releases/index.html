@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.119 安装</title>
+<title>RadioApp v3.2.120 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.119</div>
+  <div class="version">v3.2.120</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.120</h3>
+    <ul>
+      <li>节目列表长按菜单新增「立即缓存此节目」：点一下就把该节目整档音频下载到本地缓存，走原有整档下载路径（同样做 MP4 结构校验、写缓存标记、刷新节目单徽标）</li>
+      <li>手动点击算用户主动操作：不受「只在 WiFi 下载」限制，也不占预缓存名额、不受预缓存顺序影响</li>
+      <li>若该节目正处在坏文件标记有效期内，这次手动缓存允许重试——先清掉坏文件标记再重新下载；仍然失败会按原有逻辑重新记标记</li>
+      <li>开始下载 / 已完成 / 失败原因都有 Toast 提示，日志里留可核验记录（MANUAL-CACHE 前缀：节目 id、缓存文件名、字节数、校验结果或失败原因）</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.119</h3>
     <ul>
@@ -170,7 +179,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.119.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.120.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

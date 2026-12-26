@@ -627,6 +627,8 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         // v2.4.85: Delete cached audio (only if cached)
         // v3.2.118: 坏文件态下即使文件已删也要给这一项，用来清掉坏文件标记
         if (hasCachedAudio || isBadCache) options.add("删除缓存")
+        // v3.2.120: 立即缓存此节目（用户主动整档下载，不走 WiFi/名额限制；坏文件标记期内可手动重试）
+        options.add("立即缓存此节目")
         // v3.1.245: Delete all segments (only if episode has segments)
         if (hasSegments) options.add("删除分段")
         // Option: Toggle no-preprocess
@@ -692,6 +694,19 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             Toast.makeText(context, "删除缓存失败: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
                         adapter?.notifyDataSetChanged()
+                    }
+                    // v3.2.120: 用户主动整档缓存——交给播放服务的既有整档下载路径（Toast 由服务侧给出）
+                    "立即缓存此节目" -> {
+                        try {
+                            val intent = Intent(requireContext(), RadioPlaybackService::class.java).apply {
+                                action = RadioPlaybackService.ACTION_CACHE_EPISODE_NOW
+                                putExtra(RadioPlaybackService.EXTRA_EPISODE_JSON,
+                                    com.google.gson.Gson().toJson(episode))
+                            }
+                            requireContext().startService(intent)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "缓存启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
                     }
                     "标记无需预处理", "取消无需预处理" -> {
                         val nowMarked = settings.toggleNoPreprocess(requireContext(), episode.id)
