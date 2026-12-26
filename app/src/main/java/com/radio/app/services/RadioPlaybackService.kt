@@ -197,6 +197,14 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             return true
         }
 
+        /** v3.2.119: 坏文件标记的首次判定时间戳（毫秒），未标记/已到期返回 null（只读，不清标记）。 */
+        fun badCacheFileMarkedAt(context: Context, fileName: String?): Long? {
+            if (fileName.isNullOrBlank()) return null
+            val ts = (badRaw(context, fileName) ?: return null).substringBefore('|').toLongOrNull() ?: return null
+            if (System.currentTimeMillis() - ts > BAD_CACHE_TTL_MS) return null
+            return ts
+        }
+
         /** v3.2.118: 坏文件判定原因（长按菜单/日志提示用）。 */
         fun badCacheFileReason(context: Context, fileName: String?): String? {
             if (fileName.isNullOrBlank()) return null
@@ -10453,8 +10461,29 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 return false
             }
         }
-        delayPlayEpisodeId = target.id
         val delayName = try { extractCacheFileName(target.audioUrl) } catch (_: Exception) { null }
+        // v3.2.119: 真正要启动延播这一刻再判一次坏文件——预缓存阶段跳过的坏文件也不该进延播
+        //（半档/整档都下不完整，硬进去只会播 5 分钟失败再退回）。标记有效期内直接按「未延播」的
+        // 正常顺序继续（等价延播关掉的走向）；到期后 isBadCacheFile 自动清标记，照旧可重试。
+        if (isBadCacheFile(this, delayName)) {
+            val nowTs = System.currentTimeMillis()
+            val markedAt = badCacheFileMarkedAt(this, delayName) ?: nowTs
+            val usedMs = (nowTs - markedAt).coerceAtLeast(0L)
+            val usedH = String.format(java.util.Locale.US, "%.1f", usedMs / 3_600_000.0)
+            val remainH = String.format(java.util.Locale.US, "%.1f",
+                (BAD_CACHE_TTL_MS - usedMs).coerceAtLeast(0L) / 3_600_000.0)
+            val markedAtDesc = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+                .format(java.util.Date(markedAt))
+            val markedDesc = "判定时间=$markedAtDesc(${markedAt}ms), 已过=${usedH}h, " +
+                "剩余有效期=${remainH}h/${BAD_CACHE_TTL_MS / 3_600_000}h"
+            writeNotifDetailLog("DELAY-PLAY: 跳过延播(坏文件) —— 目标 ${target.title}(${target.id}) 缓存 file=$delayName " +
+                "已被判为坏文件(MP4结构校验失败), $markedDesc, 原因=${badCacheFileReason(this, delayName) ?: "未知"}; " +
+                "本轮不启动延播，按未延播的正常顺序继续（等价延播关闭）")
+            writeServiceLog("notification", "DELAY-PLAY: SKIP delay-play badFile ep=${target.id} file=$delayName $markedDesc " +
+                "原因=${badCacheFileReason(this, delayName) ?: "未知"}（按未延播正常顺序继续）")
+            return false
+        }
+        delayPlayEpisodeId = target.id
         // v3.2.107: 只有半档才登记为延播专用缓存；已有普通整档缓存直接复用、播完不删除
         if (isDelayPlayPartialCacheForEpisode(target, delayName)) {
             delayPlayCacheFileName = delayName

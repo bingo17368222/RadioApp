@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.118 安装</title>
+<title>RadioApp v3.2.119 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.118</div>
+  <div class="version">v3.2.119</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.119</h3>
+    <ul>
+      <li>新增：真正要启动延播的那一刻再判一次坏文件——目标节目已被判为坏文件（MP4 结构校验失败）且在 48 小时有效期内时，本轮不启动延播，直接按「未延播」的正常顺序继续（等价于延播开关关闭时的走向）</li>
+      <li>跳过会写日志（DELAY-PLAY 前缀）：含目标节目标题与 id、缓存文件名、坏文件判定时间（含毫秒时间戳）、已过时长、剩余有效期、判定原因，可与「正常不延播」区分，事后可核验</li>
+      <li>标记有效期内一直跳过，不受有效期影响；到期后标记自动失效，延播照旧可重试</li>
+      <li>沿用 v3.2.118：预缓存/延播准备阶段遇到坏文件同样跳过，不反复重下同一个坏档</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.118</h3>
     <ul>
@@ -161,7 +170,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.118.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.119.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
