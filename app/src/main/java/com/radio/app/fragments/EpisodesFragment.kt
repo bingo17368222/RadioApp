@@ -629,6 +629,8 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         if (hasCachedAudio || isBadCache) options.add("删除缓存")
         // v3.2.120: 立即缓存此节目（用户主动整档下载，不走 WiFi/名额限制；坏文件标记期内可手动重试）
         options.add("立即缓存此节目")
+        // v3.2.121: 缓存 5 分钟（只下前 5 分钟半档，A 部分下载失败不回退整档）
+        options.add("缓存 5 分钟")
         // v3.1.245: Delete all segments (only if episode has segments)
         if (hasSegments) options.add("删除分段")
         // Option: Toggle no-preprocess
@@ -706,6 +708,19 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             requireContext().startService(intent)
                         } catch (e: Exception) {
                             Toast.makeText(context, "缓存启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    // v3.2.121: 只缓存前 5 分钟半档——同样交给播放服务，失败不回退整档
+                    "缓存 5 分钟" -> {
+                        try {
+                            val intent = Intent(requireContext(), RadioPlaybackService::class.java).apply {
+                                action = RadioPlaybackService.ACTION_CACHE_EPISODE_PARTIAL_NOW
+                                putExtra(RadioPlaybackService.EXTRA_EPISODE_JSON,
+                                    com.google.gson.Gson().toJson(episode))
+                            }
+                            requireContext().startService(intent)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "缓存 5 分钟启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
                     }
                     "标记无需预处理", "取消无需预处理" -> {

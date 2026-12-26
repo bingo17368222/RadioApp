@@ -116,6 +116,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // v3.2.120: 节目列表长按菜单「立即缓存此节目」——用户主动操作，走既有整档下载路径
         const val ACTION_CACHE_EPISODE_NOW = "com.radio.app.CACHE_EPISODE_NOW"
         const val EXTRA_EPISODE_JSON = "episode_json"
+        // v3.2.121: 长按菜单「缓存 5 分钟」——只下前 5 分钟半档（A 部分下载，失败不回退整档）
+        const val ACTION_CACHE_EPISODE_PARTIAL_NOW = "com.radio.app.CACHE_EPISODE_PARTIAL_NOW"
 
         val pcmPregenCancelFlags: MutableMap<String, Boolean> = ConcurrentHashMap()
 
@@ -3910,6 +3912,59 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         downloadPreCacheEpisode(episode, DelayCacheKind.NONE, manual = true)
     }
 
+    /**
+     * v3.2.121: 用户主动「缓存 5 分钟」——复用 A 方案部分下载（downloadDelayPlayPartial +
+     * calcFirst300sBytes 那套），成功后按既有标记逻辑打半档标记，节目单显示「缓存 5 分钟」。
+     * 与「立即缓存此节目」相反：A 部分下载失败不回退整档，直接失败返回并提示改用整档。
+     * 手动操作同样不受「只在 WiFi 下载」、预缓存名额与顺序限制；坏文件标记有效期内允许手动重试。
+     */
+    private fun cacheEpisodePartialNow(episodeJson: String?, waitedSec: Int = 0) {
+        val episode = try {
+            if (episodeJson.isNullOrBlank()) null
+            else com.google.gson.Gson().fromJson(episodeJson, Episode::class.java)
+        } catch (_: Exception) { null }
+        if (episode == null || episode.audioUrl.isNullOrBlank()) {
+            showManualCacheToast("缓存 5 分钟失败：节目信息无效")
+            writeServiceLog("notification", "MANUAL-CACHE: 失败(5分钟) 原因=节目信息无效(无音频地址)")
+            return
+        }
+        // 预缓存正在下载时不并发写缓存目录（两个写入者会互相截断）：等它本轮结束，最多等 60 秒
+        if (isPrecaching && waitedSec < 60) {
+            if (waitedSec == 0) {
+                showManualCacheToast("正在等预缓存本轮结束，随后缓存 5 分钟：${episode.title}")
+                writeServiceLog("notification", "MANUAL-CACHE: 等待(5分钟) ep=${episode.id} 原因=预缓存下载中, 每秒重试最多60s")
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ cacheEpisodePartialNow(episodeJson, waitedSec + 1) }, 1_000)
+            return
+        }
+        val fileName = extractCacheFileName(episode.audioUrl)
+        val episodesDir = com.radio.app.RadioApplication.getEpisodesCacheDir(this)
+        if (!episodesDir.exists()) episodesDir.mkdirs()
+        val targetFile = File(episodesDir, fileName)
+        // 用户主动重试：清掉坏文件标记（连同残留文件），失败时由下载路径按原有逻辑重新记标记
+        val badReason = if (isBadCacheFile(this, fileName)) badCacheFileReason(this, fileName) ?: "未知" else null
+        if (badReason != null) {
+            clearBadCacheFileMark(this, fileName)
+            try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+            writeServiceLog("notification", "MANUAL-CACHE: 清除坏文件标记(手动重试5分钟) ep=${episode.id} file=$fileName, 原判定原因=$badReason")
+        }
+        if (targetFile.exists() && targetFile.length() > 1024) {
+            // 与节目单徽标同一口径：半档标记在 → 已缓存 5 分钟；否则视为整档
+            if (isDelayPlayPartialCacheFile(this, fileName)) {
+                showManualCacheToast("已缓存 5 分钟，无需再下：${episode.title}")
+                writeServiceLog("notification", "MANUAL-CACHE: 跳过(5分钟) ep=${episode.id} file=$fileName size=${targetFile.length()}, 原因=已有5分钟半档缓存")
+            } else {
+                showManualCacheToast("已是整档缓存，无需再下：${episode.title}")
+                writeServiceLog("notification", "MANUAL-CACHE: 跳过(5分钟) ep=${episode.id} file=$fileName size=${targetFile.length()}, 原因=已是整档缓存")
+            }
+            return
+        }
+        writeServiceLog("notification", "MANUAL-CACHE: 开始(5分钟) ep=${episode.id} title=${episode.title} file=$fileName " +
+            "触发=长按菜单缓存5分钟(不受WiFi/名额/顺序限制), 失败不回退整档, 清除坏文件标记=${badReason != null}, url=${episode.audioUrl}")
+        showManualCacheToast("开始缓存 5 分钟：${episode.title}")
+        downloadPreCacheEpisode(episode, DelayCacheKind.PARTIAL, manual = true)
+    }
+
     private fun downloadPreCacheEpisode(episode: Episode, delayKind: DelayCacheKind = DelayCacheKind.NONE,
                                         manual: Boolean = false) {
         val url = episode.audioUrl
@@ -3955,8 +4010,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         serviceScope.launch {
             try {
                 // v3.2.99: 延播目标 A 部分下载（不计普通名额）；失败清理半成品后回退整档下载，不改成在线流
+                // v3.2.121: 手动「缓存 5 分钟」不看延播下载方式设置，按用户所选直接走 A 部分下载
                 if (delayKind == DelayCacheKind.PARTIAL &&
-                    AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial") {
+                    (manual || AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial")) {
                     val partialOk = downloadDelayPlayPartial(url!!, fileName, targetFile)
                     if (partialOk) {
                         precacheCompletedCount++
@@ -3966,6 +4022,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         sendCacheStateChangedBroadcast()
                         synchronized(precacheCompletedFileNames) { precacheCompletedFileNames.add(fileName) }
                         writeServiceLog("notification", "downloadPreCacheEpisode: PARTIAL SUCCESS (延播缓存, 不计普通名额), file=$fileName, size=${targetFile.length()}")
+                        if (manual) {
+                            showManualCacheToast("已缓存 5 分钟：${episode.title}（${targetFile.length() / 1024 / 1024}MB）")
+                            writeServiceLog("notification", "MANUAL-CACHE: 完成(5分钟半档) ep=${episode.id} file=$fileName " +
+                                "size=${targetFile.length()}, 已打半档标记(节目单显示「缓存 5 分钟」)")
+                        }
                         cleanupPrecacheAudioCache()
                         try {
                             getSharedPreferences("cache_episode_mapping", MODE_PRIVATE).edit()
@@ -3973,6 +4034,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         } catch (_: Exception) {}
                         isPrecaching = false
                         Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
+                        return@launch
+                    }
+                    // v3.2.121: 手动「缓存 5 分钟」不回退整档——A 部分下载失败即失败返回，由用户改用整档
+                    if (manual) {
+                        try { File(targetFile.parentFile, "$fileName.tmp").delete() } catch (_: Exception) {}
+                        try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+                        writePreCacheLog("MANUAL-CACHE: 手动 5 分钟不回退整档 file=$fileName（A 部分下载失败：源文件结构不支持只取前 5 分钟）")
+                        writeServiceLog("notification", "MANUAL-CACHE: 失败(5分钟) ep=${episode.id} file=$fileName " +
+                            "原因=A部分下载失败, 手动5分钟不回退整档")
+                        showManualCacheToast("缓存 5 分钟失败：源文件结构不支持只取前 5 分钟，请改用「立即缓存此节目」")
+                        isPrecaching = false
+                        Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
                         return@launch
                     }
                     // A 失败：删除 .tmp 与半成品，回退到下方原有整档下载
@@ -7140,6 +7213,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 ACTION_DELAY_TEST_STOP -> stopDelayPlayTest()
                 // v3.2.120: 长按菜单「立即缓存此节目」
                 ACTION_CACHE_EPISODE_NOW -> cacheEpisodeNow(intent.getStringExtra(EXTRA_EPISODE_JSON))
+                // v3.2.121: 长按菜单「缓存 5 分钟」
+                ACTION_CACHE_EPISODE_PARTIAL_NOW -> cacheEpisodePartialNow(intent.getStringExtra(EXTRA_EPISODE_JSON))
             }
         }
         return START_STICKY

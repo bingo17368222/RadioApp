@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.120 安装</title>
+<title>RadioApp v3.2.121 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,17 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.120</div>
+  <div class="version">v3.2.121</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.121</h3>
+    <ul>
+      <li>节目列表长按菜单新增「缓存 5 分钟」：只下载该节目前 5 分钟半档（复用延播的 A 方案部分下载：取头部 5 分钟音频 + 末尾 moov 拼接），下完打半档标记，节目单显示「缓存 5 分钟」徽标</li>
+      <li>与「立即缓存此节目」的关键区别：手动选 5 分钟时，部分下载失败不会回退整档，直接失败并提示「源文件结构不支持只取前 5 分钟，请改用「立即缓存此节目」」，日志标「手动 5 分钟不回退整档」</li>
+      <li>手动点击同样不受「只在 WiFi 下载」限制，不占预缓存名额、不受预缓存顺序影响</li>
+      <li>已有缓存时按节目单徽标口径提示：已有半档 → 「已缓存 5 分钟，无需再下」；已有整档 → 「已是整档缓存，无需再下」</li>
+      <li>坏文件标记有效期内允许手动重试：先清掉坏文件标记再重新下载，仍失败按原有逻辑重新记标记</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.120</h3>
     <ul>
@@ -179,7 +189,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.120.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.121.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
