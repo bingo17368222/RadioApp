@@ -799,6 +799,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     // v3.2.51-fix: 播放计划缺当前日时的异步补拉防重入标志（主线程切歌路径触发）
     private val scheduleDayTopUpInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    // v3.2.123: 方案A——延播半档 A 部分下载连续失败计数（fileName → 连续失败次数）。
+    // 失败 <3 次不回退整档、下轮巡逻重试；满 3 次才回退整档（防止一次 Connection reset 就下 29MB 整档）。
+    private val delayPlayPartialAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     // ==================== v3.2.86 性能埋点 ====================
     // 目的：定位"3H/6H 加载后间歇性卡顿"是周期性任务、GC、IO 还是分段索引构建。
@@ -1879,11 +1882,15 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
 
     /**
      * v3.2.110: 清理"已过期"的延播 5 分钟半档缓存。
-     * 规则（用户确认口径）：只清理登记在 delay_play_cache.files 且不在 full_files 的半档，
-     * 从文件名解析节目日期（如 sijiache_20241213_1730_1930.mp4 → 20241213），
-     * 日期早于今天（Asia/Shanghai）即视为过期 → 删除文件并从 files 移除标记。
+     * v3.2.123: 过期基准改为"播放日期"（用户 2026-12-29 口径）——以当前正在播放节目的播出时刻为锚：
+     *   文件播出时刻 > 锚 = 节目单还没轮到播放 = 尚未使用到的预缓存，绝不提前清理；
+     *   只有已播过（文件播出时刻 <= 锚）才视为过期删除。
+     *   旧逻辑用日历日期与今天比较，而本节目单按列表顺序播放、日期全为过去日期，
+     *   导致未播放到的预缓存被整批误删（用户实测 12-28 21:09 一次误删 10 个/33MB）。
+     * 规则：只清理登记在 delay_play_cache.files 且不在 full_files 的半档。
      * 跳过：当前正在播放的文件、正在延播的文件、下一档延播目标文件、
-     * 10 分钟内刚写入的文件、整档延播缓存（full_files）、文件名无日期（解析失败）。
+     * 10 分钟内刚写入的文件、整档延播缓存（full_files）、文件名无播出时刻（解析失败）、
+     * 无播放锚点（currentEpisode 为空/无 startTime，保守保留）。
      * 不涉及容量上限逻辑、不改播放释放逻辑。
      */
     private fun cleanupExpiredDelayPlayCaches() {
@@ -1894,9 +1901,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val markedCount = marked.size
             val fullFiles = prefs.getStringSet("full_files", emptySet()) ?: emptySet<String>()
             val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this@RadioPlaybackService)
-            val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
-            val today = SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = tz }.format(Date())
-            val todayDash = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }.format(Date())
+            // v3.2.123: 播放日期锚 = 当前正在播放节目的播出时刻（毫秒时间戳）
+            val anchorTs = currentEpisode?.startTime?.takeIf { it > 0L }
+            val anchorDesc = if (anchorTs != null) {
+                SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(anchorTs)) +
+                        "《${currentEpisode?.title}》"
+            } else "无(保守全部保留)"
             val currentFile = currentEpisode?.audioUrl?.let { extractCacheFileName(it) }
             val activeDelayFile = delayPlayCacheFileName
             // 下一档延播目标：只在确实需要判断时才解析（避免每轮都做一次节目单定位）
@@ -1928,49 +1938,49 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (name == currentFile || name == activeDelayFile) { skipCurrent++; continue }
                 if (name == nextDelayFile) { skipNextTarget++; continue }
                 if (now - f.lastModified() < 10 * 60 * 1000L) { skipFresh++; continue }
-                val date = parseCacheFileNameDate(name)
-                if (date == null) {
+                val filePlayTs = parseCacheFileNamePlayTime(name)
+                if (filePlayTs == null) {
                     skipNoDate++
                     if (noDateDesc.size < 10) noDateDesc.add(name)
                     continue
                 }
-                if (date >= today) { skipNotExpired++; continue }
+                // v3.2.123: 播放日期基准——未轮到播放的预缓存绝不清理；无锚点时保守全部保留
+                if (anchorTs == null || filePlayTs > anchorTs) { skipNotExpired++; continue }
                 val size = f.length()
                 if (f.delete()) {
                     deleted++
                     deletedBytes += size
-                    if (deletedDesc.size < 20) deletedDesc.add("$name[节目日期=$date]")
+                    if (deletedDesc.size < 20) deletedDesc.add("$name[播出=${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(filePlayTs))}]")
                     marked.remove(name)
                 }
             }
-            writePreCacheLog("DELAY-CLEAN: 日期依据=文件名内 8 位节目日期(yyyyMMdd) 与今天 $todayDash(Asia/Shanghai) 比较; " +
-                    "登记延播文件=$markedCount 个, 实际扫描=$scanned, 删除过期半档=$deleted 个(释放 ${deletedBytes / 1024 / 1024}MB), " +
+            writePreCacheLog("DELAY-CLEAN: 过期基准=播放日期(文件名播出时刻 vs 当前播放锚点 $anchorDesc); " +
+                    "登记延播文件=$markedCount 个, 实际扫描=$scanned, 删除已播过半档=$deleted 个(释放 ${deletedBytes / 1024 / 1024}MB), " +
                     "跳过明细(当前播放/延播=$skipCurrent, 下一延播目标=$skipNextTarget, 10分钟内=$skipFresh, 整档=$skipFull, " +
-                    "日期解析失败=$skipNoDate, 未过期=$skipNotExpired, 文件不存在=$skipMissing)")
+                    "解析失败=$skipNoDate, 未播到/无锚点=$skipNotExpired, 文件不存在=$skipMissing)")
             if (deletedDesc.isNotEmpty()) {
-                writePreCacheLog("DELAY-CLEAN: 已删除过期半档 ${deletedDesc.joinToString(" | ")}")
+                writePreCacheLog("DELAY-CLEAN: 已删除已播过半档 ${deletedDesc.joinToString(" | ")}")
             }
             if (noDateDesc.isNotEmpty()) {
-                writePreCacheLog("DELAY-CLEAN: 日期解析失败(保留不删) ${noDateDesc.joinToString(" | ")}")
+                writePreCacheLog("DELAY-CLEAN: 播出时刻解析失败(保留不删) ${noDateDesc.joinToString(" | ")}")
             }
             if (deleted > 0) {
                 prefs.edit().putStringSet("files", marked).apply()
-                writeServiceLog("notification", "DELAY-CLEAN: 已清理 $deleted 个过期延播半档缓存，释放 ${deletedBytes / 1024 / 1024}MB（今天=$todayDash）")
+                writeServiceLog("notification", "DELAY-CLEAN: 已清理 $deleted 个已播过的延播半档缓存，释放 ${deletedBytes / 1024 / 1024}MB（锚点=$anchorDesc）")
                 // 缓存已删除，通知节目单把"缓存 5 分钟"恢复为未缓存
                 sendCacheStateChangedBroadcast()
             }
         } catch (_: Exception) {}
     }
 
-    /** v3.2.110: 从缓存文件名解析节目日期（yyyyMMdd），解析失败返回 null（调用方保留文件不删）。 */
-    private fun parseCacheFileNameDate(fileName: String): String? {
+    /** v3.2.123: 从缓存文件名解析播出时刻（sijiache_20260416_0900_1000.mp4 → 2026-04-16 09:00 的毫秒时间戳，Asia/Shanghai）；解析失败返回 null（调用方保留文件不删）。 */
+    private fun parseCacheFileNamePlayTime(fileName: String): Long? {
         return try {
-            val m = Regex("(\\d{8})").find(fileName) ?: return null
-            val raw = m.groupValues[1]
-            val sdf = SimpleDateFormat("yyyyMMdd", Locale.US)
+            val m = Regex("(\\d{8})_(\\d{2})(\\d{2})").find(fileName) ?: return null
+            val sdf = SimpleDateFormat("yyyyMMddHHmm", Locale.US)
+            sdf.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
             sdf.isLenient = false
-            sdf.parse(raw)
-            raw
+            sdf.parse(m.groupValues[1] + m.groupValues[2] + m.groupValues[3])?.time
         } catch (_: Exception) { null }
     }
 
@@ -3654,18 +3664,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             c.setRequestProperty("Range", "bytes=$start-$end")
             c.connect()
             if (c.responseCode != 206) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：服务器未返回 206 code=${c.responseCode}，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：服务器未返回 206 code=${c.responseCode}，由调用方按方案A决定重试或回退")
                 null
             } else {
                 val expect = end - start + 1
                 val data = c.inputStream.use { it.readBytes() }
                 if (data.size.toLong() != expect) {
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：Range 长度不符 ${data.size}/$expect，回退整档下载")
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：Range 长度不符 ${data.size}/$expect，由调用方按方案A决定重试或回退")
                     null
                 } else data
             }
         } catch (e: Exception) {
-            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退整档下载")
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，由调用方按方案A决定重试或回退")
             null
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
@@ -3752,7 +3762,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             headConn.connect()
             try {
                 if (headConn.responseCode !in 200..299) {
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：HEAD HTTP ${headConn.responseCode}，回退整档下载")
+                    writePreCacheLog("DELAY-PLAY: A 部分下载失败：HEAD HTTP ${headConn.responseCode}，由调用方按方案A决定重试或回退")
                     return false
                 }
                 total = headConn.contentLengthLong
@@ -3761,11 +3771,11 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 headConn.disconnect()
             }
             if (total <= 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：无法获取总大小，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：无法获取总大小，由调用方按方案A决定重试或回退")
                 return false
             }
             if (acceptRanges != null && !acceptRanges.lowercase().contains("bytes")) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：Accept-Ranges=$acceptRanges，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：Accept-Ranges=$acceptRanges，由调用方按方案A决定重试或回退")
                 return false
             }
             if (httpRangeGet(url, 0, 0) == null) return false
@@ -3787,12 +3797,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 i++
             }
             if (moovAt < 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 不在文件末尾，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 不在文件末尾，由调用方按方案A决定重试或回退")
                 return false
             }
             val moov = tail.copyOfRange(moovAt, tail.size)
             val headBytes = calcFirst300sBytes(moov) ?: run {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 解析失败，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：moov 解析失败，由调用方按方案A决定重试或回退")
                 return false
             }
 
@@ -3809,12 +3819,12 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 p += sz.toInt()
             }
             if (mdatDataStart < 0) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：未找到 mdat，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：未找到 mdat，由调用方按方案A决定重试或回退")
                 return false
             }
             val headEnd = mdatDataStart + headBytes - 1
             if (headEnd >= total) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：头部区间越界，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：头部区间越界，由调用方按方案A决定重试或回退")
                 return false
             }
             val headPart = httpRangeGet(url, 0, headEnd) ?: return false
@@ -3830,18 +3840,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             FileOutputStream(tmp).use { out -> out.write(headPart); out.write(moov) }
             if (!validatePartialMp4(tmp, moovSize)) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：拼接文件校验不通过，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：拼接文件校验不通过，由调用方按方案A决定重试或回退")
                 tmp.delete(); return false
             }
             if (targetFile.exists()) targetFile.delete()
             if (!tmp.renameTo(targetFile)) {
-                writePreCacheLog("DELAY-PLAY: A 部分下载失败：tmp 改名失败，回退整档下载")
+                writePreCacheLog("DELAY-PLAY: A 部分下载失败：tmp 改名失败，由调用方按方案A决定重试或回退")
                 tmp.delete(); return false
             }
             writePreCacheLog("DELAY-PLAY: A 部分下载完成 file=$fileName, 头部=${headPart.size}字节, moov=${moov.size}字节, 文件=${targetFile.length()}字节, 原文件=${total}字节")
             return true
         } catch (e: Exception) {
-            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，回退整档下载")
+            writePreCacheLog("DELAY-PLAY: A 部分下载异常：${e.message}，由调用方按方案A决定重试或回退")
             try { tmp.delete() } catch (_: Exception) {}
             return false
         }
@@ -4006,6 +4016,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     (manual || AppSettings.getInstance(this@RadioPlaybackService).delayPlayDownloadMode == "partial")) {
                     val partialOk = downloadDelayPlayPartial(url!!, fileName, targetFile)
                     if (partialOk) {
+                        delayPlayPartialAttempts.remove(fileName)
                         precacheCompletedCount++
                         failedPreCacheTargets.remove(fileName)
                         // v3.2.99: 部分下载成功即打延播专用标记（播完即删），不写入整档延播缓存集合（不占名额）
@@ -4029,6 +4040,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     }
                     // v3.2.121: 手动「缓存 5 分钟」不回退整档——A 部分下载失败即失败返回，由用户改用整档
                     if (manual) {
+                        delayPlayPartialAttempts.remove(fileName)
                         try { File(targetFile.parentFile, "$fileName.tmp").delete() } catch (_: Exception) {}
                         try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
                         writePreCacheLog("MANUAL-CACHE: 手动 5 分钟不回退整档 file=$fileName（A 部分下载失败：源文件结构不支持只取前 5 分钟）")
@@ -4039,10 +4051,21 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                         Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
                         return@launch
                     }
-                    // A 失败：删除 .tmp 与半成品，回退到下方原有整档下载
+                    // A 失败：删除 .tmp 与半成品。
+                    // v3.2.123 方案A（用户 2026-12-29 口径）：连续失败 <3 次不回退整档——本轮放弃、
+                    // 下轮巡逻重试半档（防一次 Connection reset 就白下 29MB 整档）；满 3 次才回退整档。
                     try { File(targetFile.parentFile, "$fileName.tmp").delete() } catch (_: Exception) {}
                     try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
-                    writePreCacheLog("DELAY-PLAY: A 部分下载失败，清理半成品后回退整档下载 file=$fileName（该档按普通缓存计入名额）")
+                    val attempts = (delayPlayPartialAttempts[fileName] ?: 0) + 1
+                    if (attempts < 3) {
+                        delayPlayPartialAttempts[fileName] = attempts
+                        writePreCacheLog("DELAY-PLAY: A 部分下载第 $attempts/3 次失败，本轮不回退整档、下轮巡逻重试 file=$fileName")
+                        isPrecaching = false
+                        Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+                        return@launch
+                    }
+                    delayPlayPartialAttempts.remove(fileName)
+                    writePreCacheLog("DELAY-PLAY: A 部分下载连续 $attempts 次失败，清理半成品后回退整档下载 file=$fileName（该档按普通缓存计入名额）")
                 }
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 30000

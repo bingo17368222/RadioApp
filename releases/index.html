@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.122 安装</title>
+<title>RadioApp v3.2.123 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.122</div>
+  <div class="version">v3.2.123</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.123</h3>
+    <ul>
+      <li>修复延播半档过期清理基准：改为「播放日期」——以当前正在播放节目的播出时刻为锚，节目单还没轮到的预缓存一律不清理；只有已播过的才删除（旧逻辑按日历日期比较，把未播放到的缓存整批误删，实测一次误删 10 个/33MB 并触发删了又下的死循环）</li>
+      <li>无播放锚点（未在播放）时保守全部保留，文件名解析不出播出时刻也保留不删，绝不误删未使用缓存</li>
+      <li>延播 5 分钟半档下载失败改为 3 次重试：连续失败 3 次内不回退整档、下轮巡逻自动重试；满 3 次才回退整档（防止一次 Connection reset 就白下 29MB 整档，导致节目单从「缓存 5 分钟」变成「已缓存」）</li>
+      <li>半档下载成功、手动「缓存 5 分钟」失败返回时清零重试计数</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.122</h3>
     <ul>
@@ -198,7 +207,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.122.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.123.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
