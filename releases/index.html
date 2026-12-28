@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.121 安装</title>
+<title>RadioApp v3.2.122 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.121</div>
+  <div class="version">v3.2.122</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.122</h3>
+    <ul>
+      <li>全部日志统一改为「缓存日志」的轮转方式：单文件超过 5MB 即改名为 xxx.old.log 备份并新建（保留一份历史），不再截断丢弃历史日志</li>
+      <li>覆盖三层分段日志 fingerprint_segment.log（曾膨胀到接近 20MB）、notification/perf、pcm_gen、pcm_failure、subtitle、error、jitter、dislike、fingerprint_service、mnn_init 等所有持续追加的运行日志</li>
+      <li>写入点跨 12 个文件共 28 处统一接入通用轮转函数（含 4 处 fingerprint_segment.log 写入点与 6 处 precache.log 直写点）</li>
+      <li>移除旧的 500KB 截断逻辑（只保留最近 500 行），改为 5MB 改名备份后历史完整可查</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.121</h3>
     <ul>
@@ -189,7 +198,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.121.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.122.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

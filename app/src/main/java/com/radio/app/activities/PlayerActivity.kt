@@ -1052,12 +1052,8 @@ class PlayerActivity : AppCompatActivity() {
             }
             val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
             java.io.FileWriter(logFile, true).use { it.append("[$ts][$appVersion] $msg\n") }
-            // Limit file size to 500KB
-            if (logFile.length() > 500_000) {
-                val lines = logFile.readLines()
-                val keep = lines.takeLast(500)
-                logFile.writeText(keep.joinToString("\n") + "\n")
-            }
+            // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
         } catch (_: Exception) {}
     }
     private fun writeJitterLog(msg: String) = writeLog("jitter", msg)
@@ -1072,6 +1068,7 @@ class PlayerActivity : AppCompatActivity() {
             val logFile = java.io.File(logDir, "fingerprint_segment.log")
             val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
             java.io.FileWriter(logFile, true).use { it.append("[$ts] [PlayerActivity] $msg\n") }
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
         } catch (_: Exception) {}
     }
 

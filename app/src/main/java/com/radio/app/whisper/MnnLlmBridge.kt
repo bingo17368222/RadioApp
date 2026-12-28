@@ -73,6 +73,7 @@ class MnnLlmBridge {
                 val logDir = java.io.File(android.os.Environment.getExternalStorageDirectory(), "Android/data/com.radio.app/files/logs/subtitle")
                 if (!logDir.exists()) logDir.mkdirs()
                 val logFile = java.io.File(logDir, "mnn_init.log")
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 java.io.FileWriter(logFile, true).use { it.append("[${System.currentTimeMillis()}] $msg\n") }
             } catch (_: Exception) {}
         }
@@ -109,6 +110,7 @@ class MnnLlmBridge {
             val logFile = java.io.File(logDir, "mnn_init.log")
             try {
                 logFile.parentFile?.mkdirs()
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 val log = java.io.FileWriter(logFile, true)
                 fun mnnLog(msg: String) {
                     Log.i(TAG, msg)
@@ -338,6 +340,7 @@ class MnnLlmBridge {
             val classifyLog = try {
                 val f = java.io.File("/storage/emulated/0/RadioApp/logs/subtitle/mnn_classify.log")
                 f.parentFile?.mkdirs()
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(f)
                 java.io.FileWriter(f, true)
             } catch (_: Exception) { null }
 

@@ -222,6 +222,7 @@ object SegmentGenerator {
             val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
             val versionTag = com.radio.app.RadioApplication.appVersionTag()
             java.io.FileWriter(logFile, true).use { it.append("[$ts] [$versionTag] $message\n") }
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
         } catch (e: Exception) {
             Log.e(TAG, "writeFingerprintLog failed: ${e.message}")
         }
@@ -2496,6 +2497,7 @@ object SegmentGenerator {
                 // v2.4.124: Write to precache log for visibility
                 val logFile = java.io.File(com.radio.app.RadioApplication.getLogDir(context), "precache/precache.log")
                 logFile.parentFile?.mkdirs()
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 logFile.appendText("[${java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())}] preSegmentFixed: episode=$episodeId already has ${existing.count { !it.isSimulated }} real segments (total ${existing.size}), skipping (durationMs=$durationMs)\n")
                 SegmentNotificationHelper.update(context, episodeId, episodeTitle, 1000, "预分段(已存在真实分段)")
                 SegmentNotificationHelper.endSession(context, episodeId)
@@ -2510,6 +2512,7 @@ object SegmentGenerator {
                 // v2.4.124: Write to precache log for visibility
                 val logFile = java.io.File(com.radio.app.RadioApplication.getLogDir(context), "precache/precache.log")
                 logFile.parentFile?.mkdirs()
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 val segInfo = segments.mapIndexed { i, s -> "seg[$i]: ${s.start}-${s.end}ms (${(s.end - s.start) / 1000}s) ${s.label}" }.joinToString(", ")
                 logFile.appendText("[${java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())}] preSegmentFixed: SAVED ${segments.size} fixed 15-min segments for episode=$episodeId (durationMs=$durationMs): $segInfo\n")
             }

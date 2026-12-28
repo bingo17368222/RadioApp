@@ -19,8 +19,29 @@ import java.util.Locale
 object FileLogUtils {
 
     private const val TAG = "FileLogUtils"
-    private const val MAX_LOG_SIZE = 500_000L  // 500KB
-    private const val MAX_LOG_LINES = 2000     // 保留最近2000行
+
+    /** v3.2.122: 全局日志轮转上限，与 precache.log 一致（5MB），超过即改名 .old.log 备份。 */
+    private const val MAX_ROTATE_BYTES = 5_000_000L
+
+    /**
+     * v3.2.122: 通用日志轮转——单文件超过上限（默认 5MB）时改名为 xxx.old.log 备份并新建。
+     * 与 precache.log 的轮转行为保持一致，覆盖所有持续追加的运行日志，
+     * 防止 fingerprint_segment.log 等高频日志无界膨胀（曾接近 20MB）。
+     * 同一文件被多线程并发写入时，rename 竞态无害：rename 后 FileWriter 会自动新建文件。
+     */
+    @JvmStatic
+    @Synchronized
+    fun rotateIfTooLarge(logFile: File, maxBytes: Long = MAX_ROTATE_BYTES) {
+        try {
+            if (logFile.exists() && logFile.length() > maxBytes) {
+                val name = logFile.name
+                val oldName = if (name.endsWith(".log")) name.dropLast(4) + ".old.log" else "$name.old"
+                val oldFile = File(logFile.parentFile, oldName)
+                if (oldFile.exists()) oldFile.delete()
+                logFile.renameTo(oldFile)
+            }
+        } catch (_: Exception) {}
+    }
 
     // ===== Log.e 异常日志 =====
 
@@ -82,50 +103,11 @@ object FileLogUtils {
 
             FileWriter(logFile, true).use { it.append(sb.toString()) }
 
-            // 限制文件大小
-            if (logFile.length() > MAX_LOG_SIZE) {
-                trimLogFile(logFile)
-            }
+            // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+            rotateIfTooLarge(logFile)
         } catch (_: Exception) {
             // 静默失败，不影响主流程
         }
-    }
-
-    /**
-     * 当日志文件过大时，保留最近 N 行。
-     * v3.1.55: 使用逐行读取而非 readLines()，避免 OOM。
-     */
-    private fun trimLogFile(file: File) {
-        try {
-            if (!file.exists()) return
-            // 先计算总行数（逐行读取，不加载到内存）
-            var totalLines = 0
-            file.useLines { lines ->
-                lines.forEach { totalLines++ }
-            }
-            if (totalLines <= MAX_LOG_LINES) return
-
-            // 需要保留的行数
-            val linesToKeep = MAX_LOG_LINES
-            val skipLines = totalLines - linesToKeep
-
-            // 逐行写入临时文件
-            val tempFile = File(file.absolutePath + ".tmp")
-            var lineNum = 0
-            file.useLines { lines ->
-                tempFile.bufferedWriter().use { writer ->
-                    lines.forEach { line ->
-                        lineNum++
-                        if (lineNum > skipLines) {
-                            writer.write(line)
-                            writer.newLine()
-                        }
-                    }
-                }
-            }
-            // 替换原文件
-            tempFile.renameTo(file)
-        } catch (_: Exception) {}
     }
 
     /**
@@ -144,9 +126,8 @@ object FileLogUtils {
             val versionTag = RadioApplication.appVersionTag()
             FileWriter(logFile, true).use { it.append("[$timestamp][$versionTag] [InfoFile] $msg\n") }
 
-            if (logFile.length() > MAX_LOG_SIZE) {
-                trimLogFile(logFile)
-            }
+            // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+            rotateIfTooLarge(logFile)
         } catch (_: Exception) {}
     }
 }

@@ -204,6 +204,7 @@ object ProgramBoundaryDetector {
             val f = File(dir, "fingerprint_segment.log")
             val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             // v3.2.112: 与 writeFingerprintLog 保持一致的双括号版本号，便于按行过滤
+            FileLogUtils.rotateIfTooLarge(f)
             f.appendText("$ts [[v${BuildConfig.VERSION_NAME}]] $line\n")
         } catch (_: Exception) {
         }

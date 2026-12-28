@@ -131,6 +131,7 @@ class SubtitleGeneratorService : Service() {
             try {
                 val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
                 val line = "[$ts] [$taskType/$episodeId] $msg\n"
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 FileWriter(logFile, true).use { it.append(line) }
                 Log.d(TAG, "[$taskId] $msg")
             } catch (_: Exception) {}
@@ -422,12 +423,8 @@ class SubtitleGeneratorService : Service() {
             }
             val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             FileWriter(logFile, true).use { it.append("[$ts][$appVersion] $msg\n") }
-            // Limit file size to 500KB
-            if (logFile.length() > 500_000) {
-                val lines = logFile.readLines()
-                val keep = lines.takeLast(500)
-                logFile.writeText(keep.joinToString("\n") + "\n")
-            }
+            // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
         } catch (e: Exception) {
             Log.e(TAG, "logToFile failed", e)
         }

@@ -1670,6 +1670,7 @@ class SettingsFragment : Fragment() {
                     }
                     sb.append("--- END REPORT: ${dislikedFileNames.size}/${files.size} files selected ---\n")
                     java.io.FileWriter(logFile, true).use { it.append(sb.toString()) }
+                    com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 } catch (_: Exception) { /* skip */ }
 
                 // One-line summary log
@@ -1684,6 +1685,7 @@ class SettingsFragment : Fragment() {
                             "allEpisodes=${allEpMap.size}, precache=${precacheMap.size}, " +
                             "epListByAudioUrl=${episodeListByAudioUrl.size}, epListById=${episodeListById.size}\n"
                     java.io.FileWriter(logFile, true).use { it.append(summary) }
+                    com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 } catch (_: Exception) { /* skip */ }
 
                 val selectedCount = dislikedFileNames.size

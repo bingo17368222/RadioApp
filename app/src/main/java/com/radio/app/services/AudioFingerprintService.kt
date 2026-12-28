@@ -486,6 +486,7 @@ class AudioFingerprintService : Service() {
             val logFile = File(logDir, "fingerprint_service.log")
             val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
             FileWriter(logFile, true).use { it.append("[$ts] $message\n") }
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
         } catch (e: Exception) {
             Log.e(TAG, "writeFingerprintLog failed: ${e.message}")
         }

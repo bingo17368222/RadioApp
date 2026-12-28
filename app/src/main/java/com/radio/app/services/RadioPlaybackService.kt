@@ -313,11 +313,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
                     java.io.FileWriter(logFile, true).use { it.append("[$ts][$appVersion] $msg\n") }
                     // Limit file size to 500KB
-                    if (logFile.length() > 500_000) {
-                        val lines = logFile.readLines()
-                        val keep = lines.takeLast(500)
-                        logFile.writeText(keep.joinToString("\n") + "\n")
-                    }
+                    // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+                    com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 } catch (_: Exception) {}
             }
         } catch (_: Exception) {}
@@ -1802,11 +1799,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     FileWriter(logFile, true).use { it.append("[$ts][${com.radio.app.RadioApplication.appVersionTag()}] ep=$episodeId title=$title url=$url reason=$failureReason $extra\n") }
                     Log.w(TAG, "[PcmFailure] ep=$episodeId reason=$failureReason")
                     // Limit file size to 500KB
-                    if (logFile.length() > 500_000) {
-                        val lines = logFile.readLines()
-                        val keep = lines.takeLast(500)
-                        logFile.writeText(keep.joinToString("\n") + "\n")
-                    }
+                    // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+                    com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 } catch (_: Exception) {}
             }
         } catch (_: Exception) {}
@@ -1826,11 +1820,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                     val result = if (success) "SUCCESS" else "FAILED"
                     logFile.appendText("[$ts][${com.radio.app.RadioApplication.appVersionTag()}] ep=$episodeId url=$url result=$result totalTimeMs=$totalTimeMs pcmSizeBytes=$pcmSizeBytes${detailStr}\n")
                     Log.i(TAG, "[PcmGen] ep=$episodeId result=$result totalTimeMs=${totalTimeMs}ms pcmSizeBytes=$pcmSizeBytes")
-                    if (logFile.length() > 500_000) {
-                        val lines = logFile.readLines()
-                        val keep = lines.takeLast(500)
-                        logFile.writeText(keep.joinToString("\n") + "\n")
-                    }
+                    // v3.2.122: 超限改为改名备份（与 precache.log 一致），不再截断丢弃历史
+                    com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
                 } catch (_: Exception) {}
             }
         } catch (_: Exception) {}

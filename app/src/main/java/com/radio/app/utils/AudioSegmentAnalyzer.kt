@@ -281,6 +281,7 @@ object AudioSegmentAnalyzer {
             val logFile = File(logDir, "fingerprint_segment.log")
             val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
             val versionTag = com.radio.app.RadioApplication.appVersionTag()
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
             logFile.appendText("[$ts] [$versionTag] $msg\n")
         } catch (_: Exception) {}
     }
@@ -512,14 +513,10 @@ object AudioSegmentAnalyzer {
             val url = audioUrl?.substringAfterLast("/") ?: "null"
             val detailStr = if (detail != null) " detail=$detail" else ""
             val result = if (success) "SUCCESS" else "FAILED"
+            com.radio.app.utils.FileLogUtils.rotateIfTooLarge(logFile)
             logFile.appendText("[$ts][${com.radio.app.RadioApplication.appVersionTag()}] ep=$episodeId url=$url result=$result totalTimeMs=$totalTimeMs pcmSizeBytes=$pcmSizeBytes${detailStr}\n")
             Log.i(TAG, "[PcmGen] ep=$episodeId result=$result totalTimeMs=${totalTimeMs}ms pcmSizeBytes=$pcmSizeBytes")
-            // 限制文件大小到500KB
-            if (logFile.length() > 500_000) {
-                val lines = logFile.readLines()
-                val keep = lines.takeLast(500)
-                logFile.writeText(keep.joinToString("\n") + "\n")
-            }
+            // v3.2.122: 超限改名备份已在写入前由 rotateIfTooLarge 处理，此处不再截断
         } catch (_: Exception) {}
     }
 
@@ -825,6 +822,7 @@ object AudioSegmentAnalyzer {
         // v3.1.77: 使用getLogDir()确保日志路径统一，均在logs目录下
         val precacheLog = java.io.File(com.radio.app.RadioApplication.getLogDir(context), "precache/precache.log")
         precacheLog.parentFile?.mkdirs()
+        com.radio.app.utils.FileLogUtils.rotateIfTooLarge(precacheLog)
         val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
         val pcmGenStartTime = System.currentTimeMillis()
 
@@ -1001,6 +999,7 @@ object AudioSegmentAnalyzer {
             if (deletedCount > 0) {
                 val precacheLog = java.io.File(com.radio.app.RadioApplication.getLogDir(context), "precache/precache.log")
                 precacheLog.parentFile?.mkdirs()
+                com.radio.app.utils.FileLogUtils.rotateIfTooLarge(precacheLog)
                 val ts = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
                 precacheLog.appendText("[$ts] cleanupPcmCache: deleted $deletedCount files, freed ${deleted / 1024 / 1024}MB (remaining ${(totalBytes - deleted) / 1024 / 1024}MB)\n")
             }
