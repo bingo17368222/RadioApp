@@ -5,8 +5,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -46,6 +51,8 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
     private var dateContainer: LinearLayout? = null
     private var stationContainer: LinearLayout? = null
     private var tvSelectedDate: TextView? = null
+    // v3.2.125: 选中日期旁的调休角标「班 / 休」
+    private var tvDateBadge: TextView? = null
     private var adapter: EpisodeAdapter? = null
     private val episodes = mutableListOf<Episode>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -83,6 +90,7 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         dateContainer = v.findViewById(R.id.date_container)
         stationContainer = v.findViewById(R.id.station_container)
         tvSelectedDate = v.findViewById(R.id.tv_selected_date)
+        tvDateBadge = v.findViewById(R.id.tv_date_badge)
 
         recyclerView?.layoutManager = LinearLayoutManager(context)
 
@@ -254,6 +262,8 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         val today = Calendar.getInstance()
 
         tvSelectedDate?.text = "${selectedDate.get(Calendar.YEAR)}年${selectedDate.get(Calendar.MONTH) + 1}月${selectedDate.get(Calendar.DAY_OF_MONTH)}日"
+        // v3.2.125: 调休日期角标——周六/周日调休上班标「班」，工作日调休放假标「休」，其余不标
+        updateDateBadge(com.radio.app.utils.WorkdayCalendar.workRestBadge(dateFormat.format(selectedDate.time)))
 
         // v3.1.246: 参考蜻蜓FM——日期胶囊圆角化，今天/昨天/前天语义化显示
         val surfaceColor = resolveAppAttr(com.radio.app.R.attr.appSurface)
@@ -271,14 +281,17 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
             val isSelected = cal.get(Calendar.DAY_OF_YEAR) == selectedDate.get(Calendar.DAY_OF_YEAR) &&
                     cal.get(Calendar.YEAR) == selectedDate.get(Calendar.YEAR)
             val diffDays = daysBetween(cal, today)
+            val label = when {
+                isToday -> "今天"
+                diffDays == -1 -> "昨天"
+                diffDays == 1 -> "明天"
+                diffDays == -2 -> "前天"
+                else -> dayFormat.format(cal.time)
+            }
+            // v3.2.125: 日期胶囊上的调休角标，小号彩色，跟随胶囊选中态反色
+            val badge = com.radio.app.utils.WorkdayCalendar.workRestBadge(dateFormat.format(cal.time))
             val pill = TextView(context).apply {
-                text = when {
-                    isToday -> "今天"
-                    diffDays == -1 -> "昨天"
-                    diffDays == 1 -> "明天"
-                    diffDays == -2 -> "前天"
-                    else -> dayFormat.format(cal.time)
-                }
+                text = if (badge == null) label else buildPillText(label, badge, isSelected)
                 textSize = 12f
                 gravity = Gravity.CENTER
                 setPadding(16, 8, 16, 8)
@@ -325,6 +338,38 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                 }
             } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * v3.2.125: 选中日期旁的调休角标。班=橙、休=绿，普通日期隐藏（不喧宾夺主）。
+     */
+    private fun updateDateBadge(badge: String?) {
+        val tv = tvDateBadge ?: return
+        if (badge == null) {
+            tv.visibility = View.GONE
+            return
+        }
+        tv.text = badge
+        tv.backgroundTintList = ColorStateList.valueOf(
+            if (badge == "班") Color.parseColor("#FF9800") else Color.parseColor("#4CAF50")
+        )
+        tv.visibility = View.VISIBLE
+    }
+
+    /**
+     * v3.2.125: 日期胶囊文案 + 小号角标。选中态用白色角标，未选中按类型着色。
+     */
+    private fun buildPillText(label: String, badge: String, isSelected: Boolean): CharSequence {
+        val sb = SpannableStringBuilder("$label $badge")
+        val start = label.length + 1
+        sb.setSpan(RelativeSizeSpan(0.72f), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val color = when {
+            isSelected -> Color.parseColor("#E6FFFFFF")
+            badge == "班" -> Color.parseColor("#FF9800")
+            else -> Color.parseColor("#4CAF50")
+        }
+        sb.setSpan(ForegroundColorSpan(color), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return sb
     }
 
     private fun buildStationPills() {

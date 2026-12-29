@@ -390,6 +390,23 @@ object WorkdayCalendar {
         return weekend
     }
 
+    /**
+     * v3.2.125: 日期角标——周六/周日被调休成工作日返回「班」；周一~周五被调休成休息日返回「休」；
+     * 普通周末、普通工作日、表外年份返回 null（不标）。判定与 [isNonWorkday] 完全同源。
+     */
+    fun workRestBadge(dateStr: String): String? {
+        val key = normalize(dateStr) ?: return null
+        val year = key.substring(0, 4).toIntOrNull() ?: return null
+        if (!COVERED_YEARS.contains(year)) return null
+        val weekend = isWeekendByKey(key)
+        val nonWorkday = isNonWorkday(key)
+        return when {
+            weekend && !nonWorkday -> "班"
+            !weekend && nonWorkday -> "休"
+            else -> null
+        }
+    }
+
     /** 同上，入参为 Calendar。 */
     fun isNonWorkday(cal: Calendar): Boolean {
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)

@@ -103,18 +103,39 @@
             android:layout_marginStart="8dp" />
     </LinearLayout>
 
-    <!-- 选中日期显示 -->
-    <TextView
-        android:id="@+id/tv_selected_date"
+    <!-- 选中日期显示 + 调休角标「班 / 休」 -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="2026年6月21日"
-        android:textSize="14sp"
-        android:textStyle="bold"
-        android:textColor="?attr/appTextPrimary"
+        android:orientation="horizontal"
         android:gravity="center"
         android:paddingTop="4dp"
-        android:paddingBottom="4dp" />
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/tv_selected_date"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="2026年6月21日"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:textColor="?attr/appTextPrimary"
+            android:gravity="center" />
+
+        <TextView
+            android:id="@+id/tv_date_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="班"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:textColor="#FFFFFF"
+            android:background="@drawable/bg_date_badge"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:layout_marginStart="6dp"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <HorizontalScrollView
         android:layout_width="match_parent"
