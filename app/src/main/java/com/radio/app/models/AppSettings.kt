@@ -451,6 +451,7 @@ class AppSettings private constructor() {
      * 只写 auto 来源集合 + 主集合；用户手动取消/手动标记的节目一律跳过。
      * @return 本次新增标记的数量
      */
+    @Synchronized
     fun markAutoNoPreprocessBatch(context: Context, episodeIds: Collection<String>): Int {
         var added = 0
         for (id in episodeIds) {
@@ -470,37 +471,8 @@ class AppSettings private constructor() {
         return added
     }
 
-    /**
-     * v3.2.124: 按新日历重判"自动标记"部分——只处理 autoMarkedNoPreprocess 里的节目，
-     * 手动标记/手动取消集合完全不动。返回被撤销的自动标记数量。
-     */
-    fun reconcileAutoNoPreprocess(context: Context): Int {
-        val autoSnapshot = autoMarkedNoPreprocess.toList()
-        var removed = 0
-        for (id in autoSnapshot) {
-            val date = dateOfEpisodeId(id)
-            if (date == null) {
-                Log.d("AppSettings", "reconcileAutoNoPreprocess: $id 无法解析日期，保留自动标记")
-                continue
-            }
-            if (!com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)) {
-                autoMarkedNoPreprocess.remove(id)
-                if (!manuallyMarkedNoPreprocess.contains(id) &&
-                    !manuallyUnmarkedNoPreprocess.contains(id)
-                ) {
-                    noPreprocessEpisodes.remove(id)
-                }
-                removed++
-            }
-        }
-        if (removed > 0) {
-            persistNoPreprocess(context)
-            Log.i("AppSettings", "reconcileAutoNoPreprocess: 按新日历撤销 $removed 条自动标记（手动标记未动）")
-        }
-        return removed
-    }
-
-    /** v3.2.124: 同 [reconcileAutoNoPreprocess]，但只重判给定这批节目。 */
+    /** v3.2.125: 同 [reconcileAutoNoPreprocess]，但只重判给定这批节目。 */
+    @Synchronized
     fun reconcileAutoNoPreprocessForIds(context: Context, episodeIds: Collection<String>): Int {
         var removed = 0
         for (id in episodeIds) {
@@ -520,29 +492,63 @@ class AppSettings private constructor() {
         return removed
     }
 
+    /** v3.2.125: 全量重判的汇总（用于一行日志，不逐条刷）。 */
+    data class AutoReconcileStats(val scanned: Int, val added: Int, val removed: Int)
+
     /**
-     * v3.2.124: 存量纠正——旧版只按"周六/周日"自动打标记，且与手动标记混在同一集合里，
-     * 无法逐条区分来源。这里只纠正"历史上被自动打错"的那一类：日期是周六/周日、
-     * 但按新日历其实是调休上班日（工作日）的标记。
-     * 用户手动取消集合不参与；手动标记在旧版里也无来源信息，故该口径最保守。
-     * @return 被撤销的条数
+     * v3.2.125: 节假日表扩展到 2016–2027 后，对存量节目做一次全量重判。
+     * 只处理表内年份、非虚拟条目；手动标记/手动取消一律跳过。
+     *  - 非工作日且未标记 → 新增自动标记；
+     *  - 工作日且带自动标记 → 取消自动标记；
+     *  - 工作日但带"旧版周六周日自动标记"（无来源登记）→ 一并取消（存量纠正）。
+     * 返回汇总供调用方打一行日志。
      */
-    fun migrateLegacyWeekendAutoMarks(context: Context): Int {
+    @Synchronized
+    fun reconcileAllAutoNoPreprocess(
+        context: Context,
+        candidates: List<Pair<String, String>>
+    ): AutoReconcileStats {
+        var scanned = 0
+        var added = 0
         var removed = 0
-        val snapshot = noPreprocessEpisodes.toList()
-        for (id in snapshot) {
+        var changed = false
+        for ((id, date) in candidates) {
+            if (id.isBlank() || date.length < 10) continue
+            val year = date.substring(0, 4).toIntOrNull() ?: continue
+            if (!com.radio.app.utils.WorkdayCalendar.hasYear(year)) continue
+            if (com.radio.app.utils.VirtualSchedule.isVirtualId(id)) continue
+            scanned++
             if (manuallyMarkedNoPreprocess.contains(id) || manuallyUnmarkedNoPreprocess.contains(id)) continue
-            val date = dateOfEpisodeId(id) ?: continue
-            if (!isWeekendDate(date)) continue
-            if (!com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)) {
-                noPreprocessEpisodes.remove(id)
+            val nonWorkday = com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)
+            val inAuto = autoMarkedNoPreprocess.contains(id)
+            val marked = noPreprocessEpisodes.contains(id)
+            if (nonWorkday) {
+                if (!marked) {
+                    noPreprocessEpisodes.add(id)
+                    autoMarkedNoPreprocess.add(id)
+                    added++
+                    changed = true
+                } else if (!inAuto) {
+                    // 存量里已存在的标记补登记为自动来源（不改变当前可见状态）
+                    autoMarkedNoPreprocess.add(id)
+                    changed = true
+                }
+            } else if (inAuto) {
                 autoMarkedNoPreprocess.remove(id)
+                changed = true
+                if (marked) {
+                    noPreprocessEpisodes.remove(id)
+                    removed++
+                }
+            } else if (marked && isWeekendDate(date)) {
+                // 旧版只按周六周日自动打标记且无来源登记：调休上班日必须纠正
+                noPreprocessEpisodes.remove(id)
                 removed++
-                Log.i("AppSettings", "migrateLegacyWeekendAutoMarks: 撤销存量周末自动标记 $id (date=$date 实为调休上班日)")
+                changed = true
             }
         }
-        if (removed > 0) persistNoPreprocess(context)
-        return removed
+        if (changed) persistNoPreprocess(context)
+        return AutoReconcileStats(scanned, added, removed)
     }
 
     private fun isWeekendDate(date: String): Boolean {

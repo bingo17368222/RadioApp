@@ -1241,6 +1241,26 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         return list
     }
 
+    /**
+     * v3.2.125: 取全表节目的「id + 播出日期」，用于节假日表扩展后的存量全量重判。
+     * 只读两列、不新建表、不做迁移；异常时返回空列表（调用方跳过重判）。
+     */
+    fun getAllEpisodeIdDates(): List<Pair<String, String>> {
+        val list = mutableListOf<Pair<String, String>>()
+        try {
+            val db = readableDatabase
+            val cursor = db.query(TABLE_EPISODE_INFO, arrayOf("episode_id", "date"),
+                null, null, null, null, null)
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(cursor.getColumnIndexOrThrow("episode_id")) ?: continue
+                val date = cursor.getString(cursor.getColumnIndexOrThrow("date")) ?: continue
+                if (id.isNotBlank() && date.length >= 10) list.add(Pair(id, date.substring(0, 10)))
+            }
+            cursor.close()
+        } catch (_: Exception) {}
+        return list
+    }
+
     private fun cursorToEpisode(c: Cursor): Episode = Episode().apply {
         id = c.getString(c.getColumnIndexOrThrow("episode_id"))
         title = c.getString(c.getColumnIndexOrThrow("title")).takeIf { !it.isNullOrBlank() } ?: ""

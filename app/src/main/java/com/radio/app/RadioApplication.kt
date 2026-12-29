@@ -222,18 +222,26 @@ class RadioApplication : Application() {
         }
 
         // v3.2.124: 节假日/调休日历——启动写一行数据版本日志，并按新日历重判"自动标记"部分
-        //（手动标记/手动取消一律不动）；同时纠正存量里"周六周日被误当休息日"的自动标记。
+        // v3.2.125: 表扩到 2016–2027，历史日期参与判定；启动后台全量重判一次，只输出一行汇总。
+        //（手动标记/手动取消一律不动；虚拟条目与表外年份不参与）
         try {
             com.radio.app.utils.WorkdayCalendar.ensureStartupLog(this)
-            val settings = com.radio.app.models.AppSettings.getInstance(this)
-            val legacyRemoved = settings.migrateLegacyWeekendAutoMarks(this)
-            val reconciled = settings.reconcileAutoNoPreprocess(this)
-            if (legacyRemoved > 0 || reconciled > 0) {
-                android.util.Log.w(
-                    "RadioApplication",
-                    "v3.2.124: 自动无需预处理标记纠正 存量周末误标=$legacyRemoved 按新日历撤销=$reconciled"
-                )
-            }
+            Thread {
+                try {
+                    val settings = com.radio.app.models.AppSettings.getInstance(this)
+                    val candidates = try {
+                        com.radio.app.database.RadioDatabaseHelper.getInstance(this).getAllEpisodeIdDates()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    val stats = settings.reconcileAllAutoNoPreprocess(this, candidates)
+                    com.radio.app.utils.WorkdayCalendar.logReconcileSummary(
+                        this, stats.scanned, stats.added, stats.removed
+                    )
+                } catch (e: Exception) {
+                    android.util.Log.e("RadioApplication", "v3.2.125: 全量重判失败: ${e.message}")
+                }
+            }.start()
         } catch (e: Exception) {
             android.util.Log.e("RadioApplication", "v3.2.124: WorkdayCalendar 初始化失败: ${e.message}")
         }

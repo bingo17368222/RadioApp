@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.124 安装</title>
+<title>RadioApp v3.2.125 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.124</div>
+  <div class="version">v3.2.125</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.125</h3>
+    <ul>
+      <li>内置节假日表由「2026+2027」向前扩展到 2016–2027 共 12 年，历史日期开始参与工作日/调休判定</li>
+      <li>每年放假日与调休上班日按当年国务院办公厅通知逐条写死，表内每年一行注释标注年份与通知依据；不同年份的春节、国庆起止与调休天数不做格式外推</li>
+      <li>启动时按新表对存量节目做一次全量重判，只输出一行汇总日志：重判 N 条、新增自动标记 A 条、取消自动标记 B 条；不逐条刷日志</li>
+      <li>手动标记与手动取消依旧一律不动；虚拟节目、缓存、播放计划等既有逻辑不变</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.124</h3>
     <ul>
@@ -218,7 +227,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.124.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.125.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
