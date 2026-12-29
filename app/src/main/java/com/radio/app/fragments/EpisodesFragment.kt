@@ -556,7 +556,10 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
     override fun onEpisodeClick(episode: Episode) {
         val audioUrl = episode.audioUrl
         if (audioUrl.isNullOrBlank()) {
-            Toast.makeText(context, "该节目直播尚未结束，暂无回放音频", Toast.LENGTH_SHORT).show()
+            // v3.2.124: 虚拟节目在工作日模板里找不到源站音频时，明确提示该时段无音频，不伪造
+            val msg = if (com.radio.app.utils.VirtualSchedule.isVirtualId(episode.id))
+                "该时段源站无对应音频" else "该节目直播尚未结束，暂无回放音频"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             return
         }
 

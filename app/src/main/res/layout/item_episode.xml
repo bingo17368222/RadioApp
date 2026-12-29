@@ -85,6 +85,16 @@
                     android:layout_marginStart="8dp" />
 
                 <TextView
+                    android:id="@+id/tv_virtual_indicator"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="调休虚拟"
+                    android:textSize="10sp"
+                    android:textColor="#7E57C2"
+                    android:visibility="gone"
+                    android:layout_marginStart="8dp" />
+
+                <TextView
                     android:id="@+id/tv_subtitle_indicator"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"

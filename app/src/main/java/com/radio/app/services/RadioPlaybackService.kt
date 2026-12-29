@@ -791,6 +791,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     @Volatile
     private var playbackStarted = false
     private var currentPlayingUrl = ""
+    // v3.2.124: 虚拟节目本地切片缺失时回退为源档流式播放，记录"源档内偏移"，
+    // 播放进度仍按虚拟条目自身（0 起）记账，避免与源站整档进度互相污染。
+    private var virtualStreamOffsetMs = 0L
     // [v2.0.77] Issue 6 Fix: Track whether we've already called startForeground() to avoid
     // repeated startForeground() calls which cause notification flicker/disappear on many OEM devices.
     private var isForegroundService = false
@@ -2596,34 +2599,35 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     /**
-     * v3.0.3: 对预缓存列表中的周末节目自动标记为无需预处理。
-     * 用于覆盖列表中历史保存、尚未被标记的周末节目。
+     * v3.0.3: 对预缓存列表中的休息日节目自动标记为无需预处理。
+     * v3.2.124: 判定改走 WorkdayCalendar 单一入口（周末 / 法定节假日 / 调休放假都算休息日；
+     * 被调休成上班的周六周日算工作日并撤销旧自动标记）。只动自动标记，手动标记/手动取消不碰。
      */
     private fun markWeekendEpisodesNoPreprocess(episodes: List<Episode>) {
         try {
             val settings = AppSettings.getInstance(this)
-            val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            dateFormat.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
-            var markedCount = 0
+            val nonWorkdayIds = mutableListOf<String>()
+            val workdayIds = mutableListOf<String>()
             for (ep in episodes) {
                 val dateStr = ep.broadcastAt?.take(10) ?: continue
-                val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
-                cal.time = dateFormat.parse(dateStr) ?: continue
-                val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
-                if (dayOfWeek == java.util.Calendar.SATURDAY || dayOfWeek == java.util.Calendar.SUNDAY) {
-                    ep.id?.let { episodeId ->
-                        if (!settings.isNoPreprocess(episodeId)) {
-                            settings.markNoPreprocess(this, episodeId)
-                            markedCount++
-                        }
-                    }
+                val id = ep.id ?: continue
+                if (id.isBlank()) continue
+                if (com.radio.app.utils.WorkdayCalendar.isNonWorkday(dateStr)) {
+                    nonWorkdayIds.add(id)
+                } else {
+                    workdayIds.add(id)
                 }
             }
-            if (markedCount > 0) {
-                writePreCacheLog("markWeekendEpisodesNoPreprocess: marked $markedCount weekend episodes as no-preprocess")
+            val markedCount = settings.markAutoNoPreprocessBatch(this, nonWorkdayIds)
+            val clearedCount = settings.reconcileAutoNoPreprocessForIds(this, workdayIds)
+            if (markedCount > 0 || clearedCount > 0) {
+                writePreCacheLog(
+                    "markNonWorkdayEpisodesNoPreprocess: 自动标记 $markedCount 条（休息日，含法定节假日/调休放假），" +
+                        "撤销旧周末自动标记 $clearedCount 条（调休上班日），手动标记未动"
+                )
             }
         } catch (e: Exception) {
-            writePreCacheLog("markWeekendEpisodesNoPreprocess: error: ${e.message}")
+            writePreCacheLog("markNonWorkdayEpisodesNoPreprocess: error: ${e.message}")
         }
     }
 
@@ -3966,8 +3970,194 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         downloadPreCacheEpisode(episode, DelayCacheKind.PARTIAL, manual = true)
     }
 
+    /**
+     * v3.2.124: 调休虚拟节目的缓存落地。
+     * 1) 先确保该条目引用的源站整档文件已缓存（按普通整档下载：占名额、参与容量清理、用完不删）；
+     * 2) 在本地用 MediaExtractor + MediaMuxer 按样本边界切/拼成虚拟条目自己的文件；
+     * 3) 切/拼失败 → 记「缓存异常」（48 小时红色徽标），节目仍可流式回退播放；
+     * 4) 启动下载前先检查剩余空间，空间不够只记日志、不启动下载。
+     */
+    private fun cacheVirtualEpisode(episode: Episode, delayKind: DelayCacheKind, manual: Boolean) {
+        val fileName = extractCacheFileName(episode.audioUrl ?: "")
+        val episodesDir = com.radio.app.RadioApplication.getEpisodesCacheDir(this)
+        if (!episodesDir.exists()) episodesDir.mkdirs()
+        val targetFile = File(episodesDir, fileName)
+        if (targetFile.exists() && targetFile.length() > 1024) {
+            writePreCacheLog("VIRTUAL: 已缓存，跳过 ep=${episode.id} file=$fileName")
+            if (manual) showManualCacheToast("已缓存，无需下载：${episode.title}")
+            isPrecaching = false
+            Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
+            return
+        }
+        if (isBadCacheFile(this, fileName)) {
+            writePreCacheLog("VIRTUAL: 坏文件标记有效期内跳过 ep=${episode.id} file=$fileName 原因=${badCacheFileReason(this, fileName) ?: "未知"}")
+            if (manual) showManualCacheToast("缓存失败：该节目仍在坏文件标记期内")
+            isPrecaching = false
+            Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 3_000)
+            return
+        }
+        val spec = com.radio.app.utils.VirtualSchedule.loadSpec(this, episode.id)
+        if (spec == null || spec.spans.isEmpty()) {
+            writePreCacheLog("VIRTUAL: 无映射/无音频 ep=${episode.id} → 不下载、不伪造音频，跳过（不标坏文件）")
+            if (manual) showManualCacheToast("该时段源站无对应音频，无法缓存")
+            markPreCacheFailed(fileName, episode)
+            isPrecaching = false
+            Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+            return
+        }
+        serviceScope.launch {
+            try {
+                // 1) 源档整档缓存（缺哪块补哪块；同一块只下一次）
+                val sourceFiles = LinkedHashMap<String, File>()
+                val missing = mutableListOf<com.radio.app.utils.VirtualSchedule.Span>()
+                for (span in spec.spans) {
+                    if (span.blockUrl.isBlank()) continue
+                    if (sourceFiles.containsKey(span.blockUrl)) continue
+                    val f = File(episodesDir, extractCacheFileName(span.blockUrl))
+                    sourceFiles[span.blockUrl] = f
+                    if (!f.exists() || f.length() <= 1024) missing.add(span)
+                }
+                if (missing.isNotEmpty()) {
+                    // 空间检查：待下载源档（HEAD 预估）+ 切片输出（按时长/码率估算）+ 100MB 余量
+                    var needBytes = estimatedVirtualOutputBytes(spec) + 100L * 1024 * 1024
+                    for (m in missing) needBytes += headContentLength(m.blockUrl)
+                    val freeBytes = try { episodesDir.usableSpace } catch (_: Exception) { 0L }
+                    if (freeBytes in 1 until needBytes) {
+                        writePreCacheLog(
+                            "VIRTUAL-SPACE: 空间不足，不启动下载 ep=${episode.id} 需要≈${needBytes / 1024 / 1024}MB " +
+                                "剩余=${freeBytes / 1024 / 1024}MB（待下源档=${missing.size}块）"
+                        )
+                        writeServiceLog("notification", "VIRTUAL-SPACE: 空间不足，不启动下载 ep=${episode.id}, 需要≈${needBytes / 1024 / 1024}MB 剩余=${freeBytes / 1024 / 1024}MB")
+                        if (manual) showManualCacheToast("空间不足：需要约 ${needBytes / 1024 / 1024}MB，剩余 ${freeBytes / 1024 / 1024}MB")
+                        isPrecaching = false
+                        Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 60_000)
+                        return@launch
+                    }
+                    writePreCacheLog("VIRTUAL: 源档缺失 ${missing.size} 块，开始整档下载 ep=${episode.id}")
+                    for (m in missing) {
+                        val f = sourceFiles[m.blockUrl] ?: continue
+                        val ok = downloadAudioFile(m.blockUrl, f)
+                        if (!ok || !f.exists() || f.length() <= 1024) {
+                            writePreCacheLog("VIRTUAL: 源档下载失败 block=${f.name} → 标缓存异常 ep=${episode.id}")
+                            recordBadCacheFile(fileName, "源档下载失败:${f.name}")
+                            if (manual) showManualCacheToast("缓存失败：源档下载失败（${f.name}）")
+                            sendCacheStateChangedBroadcast()
+                            isPrecaching = false
+                            Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+                            return@launch
+                        }
+                        writePreCacheLog("VIRTUAL: 源档整档缓存完成 block=${f.name} size=${f.length()}")
+                    }
+                }
+                // 2) 本地按样本边界切/拼
+                val segments = ArrayList<com.radio.app.utils.VirtualAudioCutter.Segment>()
+                for (span in spec.spans) {
+                    val f = sourceFiles[span.blockUrl] ?: continue
+                    if (!f.exists() || f.length() <= 1024) continue
+                    segments.add(com.radio.app.utils.VirtualAudioCutter.Segment(f, span.offsetMs, span.durationMs))
+                }
+                if (segments.size != spec.spans.size || segments.isEmpty()) {
+                    writePreCacheLog("VIRTUAL: 源档不齐（需要${spec.spans.size}段，实际${segments.size}段）→ 标缓存异常 ep=${episode.id}")
+                    recordBadCacheFile(fileName, "源档不齐")
+                    sendCacheStateChangedBroadcast()
+                    isPrecaching = false
+                    Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+                    return@launch
+                }
+                val tmp = File(episodesDir, "$fileName.tmp")
+                val err = com.radio.app.utils.VirtualAudioCutter.cut(segments, tmp)
+                if (err != null || !tmp.exists() || tmp.length() <= 1024) {
+                    try { tmp.delete() } catch (_: Exception) {}
+                    writePreCacheLog("VIRTUAL: 本地切/拼失败 ep=${episode.id} 原因=$err → 标缓存异常，允许流式播放")
+                    writeServiceLog("notification", "VIRTUAL: 本地切/拼失败 ep=${episode.id} 原因=$err, 已记缓存异常(48h), 播放时回退源档流式")
+                    recordBadCacheFile(fileName, "本地切/拼失败:${err ?: "输出为空"}")
+                    if (manual) showManualCacheToast("缓存失败：本地切/拼失败，可流式播放")
+                    sendCacheStateChangedBroadcast()
+                    isPrecaching = false
+                    Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+                    return@launch
+                }
+                val mp4 = com.radio.app.utils.Mp4StructureValidator.validate(tmp)
+                if (!mp4.ok) {
+                    try { tmp.delete() } catch (_: Exception) {}
+                    writePreCacheLog("VIRTUAL: 切片 MP4 校验失败 ep=${episode.id} 原因=${mp4.reason} → 标缓存异常")
+                    recordBadCacheFile(fileName, "切片MP4校验失败:${mp4.reason}")
+                    if (manual) showManualCacheToast("缓存失败：切片结构校验不通过（${mp4.reason}）")
+                    sendCacheStateChangedBroadcast()
+                    isPrecaching = false
+                    Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+                    return@launch
+                }
+                try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+                if (!tmp.renameTo(targetFile)) {
+                    writePreCacheLog("VIRTUAL: 切片落盘失败 ep=${episode.id} tmp=$tmp target=$targetFile")
+                    try { tmp.delete() } catch (_: Exception) {}
+                    recordBadCacheFile(fileName, "切片落盘失败")
+                    isPrecaching = false
+                    Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+                    return@launch
+                }
+                // 3) 成功：按普通缓存计数、写映射、参与容量清理（不使用"用完即删"）
+                precacheCompletedCount++
+                synchronized(precacheCompletedFileNames) { precacheCompletedFileNames.add(fileName) }
+                failedPreCacheTargets.remove(fileName)
+                try {
+                    getSharedPreferences("cache_episode_mapping", MODE_PRIVATE).edit()
+                        .putString(fileName, com.google.gson.Gson().toJson(episode)).apply()
+                    com.radio.app.database.RadioDatabaseHelper.getInstance(this@RadioPlaybackService).saveEpisodeInfo(episode)
+                } catch (_: Exception) {}
+                writePreCacheLog(
+                    "VIRTUAL: SUCCESS ep=${episode.id} file=$fileName size=${targetFile.length()} " +
+                        "spans=${segments.size} 时长=${mp4.durationMs / 1000}s (源档整档按普通缓存占名额)"
+                )
+                if (manual) showManualCacheToast("缓存完成：${episode.title}（${targetFile.length() / 1024 / 1024}MB）")
+                sendCacheStateChangedBroadcast()
+                cleanupPrecacheAudioCache()
+                isPrecaching = false
+                Handler(Looper.getMainLooper()).post { triggerPreCache(continueChain = true) }
+            } catch (e: Exception) {
+                writePreCacheLog("VIRTUAL: 缓存异常 ep=${episode.id} ${e.message}")
+                recordBadCacheFile(fileName, "虚拟缓存异常:${e.message}")
+                sendCacheStateChangedBroadcast()
+                isPrecaching = false
+                Handler(Looper.getMainLooper()).postDelayed({ triggerPreCache(continueChain = true) }, 10_000)
+            }
+        }
+    }
+
+    /** 虚拟切片输出体积估算（按 96kbps ≈ 12KB/s，用于空间预检）。 */
+    private fun estimatedVirtualOutputBytes(spec: com.radio.app.utils.VirtualSchedule.Spec): Long {
+        val durMs = spec.spans.sumOf { it.durationMs }
+        return (durMs / 1000L) * 12_000L
+    }
+
+    /** HEAD 取源档大小（失败返回 0，仅用于空间预检）。 */
+    private fun headContentLength(url: String): Long {
+        if (url.isBlank()) return 0L
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = URL(url).openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = "HEAD"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36")
+            conn.setRequestProperty("Referer", "https://www.hndt.com/")
+            conn.connect()
+            if (conn.responseCode in 200..299) conn.contentLengthLong.coerceAtLeast(0L) else 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     private fun downloadPreCacheEpisode(episode: Episode, delayKind: DelayCacheKind = DelayCacheKind.NONE,
                                         manual: Boolean = false) {
+        // v3.2.124: 调休虚拟节目——源档按普通整档缓存，虚拟条目在本地按样本边界切/拼成独立文件。
+        if (com.radio.app.utils.VirtualSchedule.isVirtualEpisode(episode)) {
+            cacheVirtualEpisode(episode, delayKind, manual)
+            return
+        }
         val url = episode.audioUrl
         if (url == null || url.isBlank() || !url.startsWith("http")) {
             Log.w(TAG, "Pre-cache: invalid URL for ${episode.title}, skipping: $url")
@@ -5966,16 +6156,18 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             if (episodeKey.isBlank()) -1L else getSharedPreferences("playback_positions", MODE_PRIVATE).getLong(episodeKey, -1L)
         }
         if (savedPos > 0 && !isLive) {
+            // v3.2.124: 虚拟节目回退源档流式时，进度按虚拟条目 0 起记账，seek 时补上源档内偏移。
+            val seekPos = if (virtualStreamOffsetMs > 0) savedPos + virtualStreamOffsetMs else savedPos
             isSeekingToPosition = true
             lastPositionRestoreTime = System.currentTimeMillis()
             runOnPlayerThread { player?.playWhenReady = false }  // Keep paused until seek completes
             // v3.2.83: 恢复位置的 seek 同样在 Player 线程执行，并带代际超时保护。
             val restoreGen = ++seekGeneration
             scheduleSeekTimeout(restoreGen)
-            playerSeekTo(savedPos) { ok ->
+            playerSeekTo(seekPos) { ok ->
                 if (ok) lastSeekAtMs = System.currentTimeMillis()
             }
-            Log.d(TAG, "Restored position: ${savedPos}ms, waiting for seek completion before play, will not save position for 5s")
+            Log.d(TAG, "Restored position: ${seekPos}ms (virtualOffset=$virtualStreamOffsetMs), waiting for seek completion before play, will not save position for 5s")
             // v2.4.37: 5 秒宽限期，避免恢复位置期间被周期保存覆盖。
             positionSaveHandler?.postDelayed({
                 if (restoreGen == seekGeneration) {
@@ -6051,7 +6243,9 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             writeServiceLog("playback", " saveCurrentPosition: SKIP (delay-play episode ${ep.id})")
             return
         }
-        val pos = getCurrentPosition()  // [v2.0.62] Use authoritative position
+        var pos = getCurrentPosition()  // [v2.0.62] Use authoritative position
+        // v3.2.124: 虚拟节目回退源档流式时，播放器位置含源档内偏移；落库必须换算回虚拟条目自身的 0 起进度。
+        if (virtualStreamOffsetMs > 0) pos = (pos - virtualStreamOffsetMs).coerceAtLeast(0L)
         // v2.4.36: Allow saving even at pos=0 - previously pos<=0 was skipped, but
         // this meant if user started playing from beginning, position was never saved.
         if (pos < 0) return
@@ -7801,6 +7995,22 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         }
         downloadProgressPct = 0; downloadDoneBytes = 0; downloadTotalBytes = 0
         currentStreamUrl = episode.audioUrl ?: ""
+        virtualStreamOffsetMs = 0L
+        // v3.2.124: 虚拟节目切片缺失/损坏时允许"只做流式播放"——回退到源档 URL，并记下段内偏移；
+        // 有本地切片时仍按普通缓存文件播放（getLocalCacheFile 按虚拟条目自己的文件名命中）。
+        if (com.radio.app.utils.VirtualSchedule.isVirtualEpisode(episode) &&
+            getLocalCacheFile(currentStreamUrl) == null
+        ) {
+            val plan = com.radio.app.utils.VirtualSchedule.resolveStreamingPlan(this, episode)
+            if (plan != null) {
+                currentStreamUrl = plan.first
+                virtualStreamOffsetMs = plan.second
+                writeServiceLog(
+                    "playback",
+                    " playEpisode: 虚拟节目无本地切片，回退源档流式播放 ep=${episode.id} url=${plan.first} offset=${plan.second}ms"
+                )
+            }
+        }
         currentPlayingUrl = currentStreamUrl
         // v2.4.144: Prefer locally cached audio file for playback if available.
         val localCacheFile = getLocalCacheFile(currentStreamUrl)
@@ -8879,6 +9089,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
         // distinctBy{id}无法合并 → 再按audioUrl去重一次，优先保留带完整时间戳的版本，
         // 避免播放计划/节目单出现重复节目。必须在startTime推导与排序之前执行。
         combinedList = dedupeEpisodesByUrl(combinedList)
+        // v3.2.124: 某日生成虚拟节目单后，被引用的源站整档文件不再作为独立节目进计划；
+        // 无音频的虚拟条目也不进计划（避免计划里出现必然放不出的条目）。
+        val sizeBeforeVirtualFilter = combinedList.size
+        combinedList = com.radio.app.utils.VirtualSchedule.filterScheduleCandidates(this, combinedList)
+        if (combinedList.size != sizeBeforeVirtualFilter) {
+            writeServiceLog("schedule", "buildPlaybackSchedule: 虚拟节目单过滤 ${sizeBeforeVirtualFilter - combinedList.size} 条（源档整档/无音频虚拟）")
+        }
 
         // v3.1.212-fix: 先遍历combinedList，为所有startTime=0的节目从broadcastAt推导时间戳，
         // 再按broadcastAt日期+startTime排序。顺序不可调换：推导必须在排序之前进行。
@@ -9062,6 +9279,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                 }
                                 .thenBy { it.startTime }
                         )
+                        // v3.2.124: fallback4 重建列表后同样按虚拟节目单过滤（源档整档/无音频虚拟）
+                        combinedList = com.radio.app.utils.VirtualSchedule.filterScheduleCandidates(this@RadioPlaybackService, combinedList)
                         currentIdx = combinedList.indexOfFirst {
                             it.id == curId || it.id == curId.removeSuffix("-cross") || it.audioUrl == currentPlayingUrl ||
                             (currentFilename.isNotBlank() && it.audioUrl?.substringAfterLast("/")?.substringBefore(".") == currentFilename)
@@ -9234,7 +9453,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                                 val freshEpisodes = apiService.fetchEpisodesByDateSync(curStation, nextDateStr)
                                 if (!freshEpisodes.isNullOrEmpty()) {
                                     writeServiceLog("schedule", "buildPlaybackSchedule: API补充获取 $nextDateStr 共${freshEpisodes.size}个节目")
-                                    for (ep in freshEpisodes) {
+                                    val plannedFresh = com.radio.app.utils.VirtualSchedule.filterScheduleCandidates(this@RadioPlaybackService, freshEpisodes)
+                                    for (ep in plannedFresh) {
                                         if (nextPlanned.size >= FUTURE_PLAN_COUNT) break
                                         val isDislikedById2 = settings.isDisliked(ep.id)
                                         val isDislikedByTitle2 = settings.isDislikedByTitle(ep.stationId, ep.title)
@@ -9673,19 +9893,13 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
     }
 
     /**
-     * v2.4.140: Check whether a yyyy-MM-dd date falls on Saturday or Sunday.
+     * v2.4.140: 判断某天是否"按周末口径处理"。
+     * v3.2.124: 改由 WorkdayCalendar 统一判定（周末 / 法定节假日 / 调休放假）；表外年份回退只看周几。
      */
-    private fun isWeekendDate(dateStr: String): Boolean {
+    private fun isNonWorkdayDate(dateStr: String): Boolean {
+        if (dateStr.length < 10) return false
         return try {
-            val cal = java.util.Calendar.getInstance()
-            val parts = dateStr.split("-")
-            if (parts.size == 3) {
-                cal.set(parts[0].toInt(), parts[1].toInt() - 1, parts[2].toInt())
-                val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
-                dayOfWeek == java.util.Calendar.SATURDAY || dayOfWeek == java.util.Calendar.SUNDAY
-            } else {
-                false
-            }
+            com.radio.app.utils.WorkdayCalendar.isNonWorkday(dateStr)
         } catch (_: Exception) {
             false
         }
@@ -9709,7 +9923,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             }
             val dateStr = ep.broadcastAt?.take(10) ?: ""
             val settings = AppSettings.getInstance(this)
-            val noPreprocess = settings.isNoPreprocess(ep.id ?: "") || isWeekendDate(dateStr)
+            val noPreprocess = settings.isNoPreprocess(ep.id ?: "") || isNonWorkdayDate(dateStr)
             if (!noPreprocess) {
                 // Restore original current state; the caller will set the new episode itself.
                 currentEpisode = originalEpisode

@@ -206,28 +206,43 @@ class EpisodeApiService private constructor() {
                 fetchVodPrograms(cid, stationId, dateStr, timestamp)
             }
 
-            // v2.4.138: Automatically mark weekend episodes as "no preprocessing needed".
-            val dayOfWeek = targetCal.get(Calendar.DAY_OF_WEEK)
-            val isWeekend = dayOfWeek == Calendar.SATURDAY || dayOfWeek == Calendar.SUNDAY
-            if (isWeekend && !episodes.isNullOrEmpty()) {
+            // v3.2.124: 节假日/调休统一判定（WorkdayCalendar 单一入口），替换原来的固定周几判定。
+            // 非工作日（周末 / 法定节假日 / 调休放假）→ 自动打「无需预处理」；
+            // 工作日（含被调休成上班的周六周日）→ 撤销该批节目里旧的自动标记，手动标记不动。
+            val appContext = com.radio.app.RadioApplication.instance
+            if (!episodes.isNullOrEmpty()) {
                 try {
-                    val settings = com.radio.app.models.AppSettings.getInstance(com.radio.app.RadioApplication.instance)
-                    var markedCount = 0
-                    for (ep in episodes) {
-                        ep.id?.let {
-                            if (!settings.isNoPreprocess(it)) {
-                                settings.markNoPreprocess(com.radio.app.RadioApplication.instance, it)
-                                markedCount++
-                            }
+                    val settings = com.radio.app.models.AppSettings.getInstance(appContext)
+                    val ids = episodes.mapNotNull { it.id?.takeIf { id -> id.isNotBlank() } }
+                    val nonWorkday = com.radio.app.utils.WorkdayCalendar.isNonWorkday(dateStr)
+                    if (nonWorkday) {
+                        val marked = settings.markAutoNoPreprocessBatch(appContext, ids)
+                        if (marked > 0) {
+                            Log.d(TAG, "[WorkdayCalendar] $dateStr 非工作日：自动标记无需预处理 $marked 条（等同周末口径）")
+                        }
+                    } else {
+                        val cleared = settings.reconcileAutoNoPreprocessForIds(appContext, ids)
+                        if (cleared > 0) {
+                            Log.d(TAG, "[WorkdayCalendar] $dateStr 工作日：撤销旧的周末自动标记 $cleared 条")
                         }
                     }
-                    Log.d(TAG, "fetchEpisodesByDateSync: auto-marked $markedCount weekend episodes as no-preprocess for $dateStr")
                 } catch (e: Exception) {
-                    Log.w(TAG, "fetchEpisodesByDateSync: failed to auto-mark weekend episodes", e)
+                    Log.w(TAG, "fetchEpisodesByDateSync: WorkdayCalendar 标记失败", e)
                 }
             }
 
-            return episodes
+            // v3.2.124: 工作日 + 源站给的是周末式大时段打包 → 生成「调休虚拟节目单」。
+            // 不满足条件（非工作日 / 结构匹配 / 无模板）时原样返回。
+            return try {
+                if (episodes.isNullOrEmpty()) {
+                    episodes
+                } else {
+                    com.radio.app.utils.VirtualSchedule.augment(appContext, stationId, dateStr, episodes)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "fetchEpisodesByDateSync: VirtualSchedule.augment 失败", e)
+                episodes
+            }
         } catch (e: Exception) {
             Log.e(TAG, "fetchEpisodesByDateSync failed for $stationId $dateStr", e)
             return null

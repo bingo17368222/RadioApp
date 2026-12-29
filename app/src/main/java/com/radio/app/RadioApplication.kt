@@ -221,6 +221,23 @@ class RadioApplication : Application() {
             android.util.Log.e("RadioApplication", "v3.2.81: 周末污染清理失败: ${e.message}")
         }
 
+        // v3.2.124: 节假日/调休日历——启动写一行数据版本日志，并按新日历重判"自动标记"部分
+        //（手动标记/手动取消一律不动）；同时纠正存量里"周六周日被误当休息日"的自动标记。
+        try {
+            com.radio.app.utils.WorkdayCalendar.ensureStartupLog(this)
+            val settings = com.radio.app.models.AppSettings.getInstance(this)
+            val legacyRemoved = settings.migrateLegacyWeekendAutoMarks(this)
+            val reconciled = settings.reconcileAutoNoPreprocess(this)
+            if (legacyRemoved > 0 || reconciled > 0) {
+                android.util.Log.w(
+                    "RadioApplication",
+                    "v3.2.124: 自动无需预处理标记纠正 存量周末误标=$legacyRemoved 按新日历撤销=$reconciled"
+                )
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("RadioApplication", "v3.2.124: WorkdayCalendar 初始化失败: ${e.message}")
+        }
+
         // v2.4.52: Kill :subtitle process if APK version changed.
         // The :subtitle process (SubtitleGeneratorService) survives APK updates.
         // Once .so is loaded, it can't be unloaded. We must kill the process

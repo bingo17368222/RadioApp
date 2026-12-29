@@ -214,6 +214,18 @@ class EpisodeAdapter(
             holder.tvCachedIndicator.visibility = View.GONE
         }
 
+        // v3.2.124: 调休/时间冲突日的虚拟节目独立标识（位置与「缓存 5 分钟」「缓存异常」徽标对齐）；
+        // 源站该时段无音频时同一徽标直接标注「无音频」，不伪造可播地址。
+        val isVirtual = com.radio.app.utils.VirtualSchedule.isVirtualId(episode.id)
+        if (isVirtual) {
+            val noAudio = episode.audioUrl.isNullOrBlank()
+            holder.tvVirtualIndicator.text = if (noAudio) "调休虚拟·无音频" else "调休虚拟"
+            holder.tvVirtualIndicator.setTextColor(Color.parseColor(if (noAudio) "#9E9E9E" else "#7E57C2"))
+            holder.tvVirtualIndicator.visibility = View.VISIBLE
+        } else {
+            holder.tvVirtualIndicator.visibility = View.GONE
+        }
+
         // [v2.4.18] Check subtitle status: "完整字幕" (complete) vs "部分字幕" (incomplete) vs none
         val subtitleStatus = try {
             val dbHelper = com.radio.app.database.RadioDatabaseHelper.getInstance(ctx)
@@ -266,6 +278,7 @@ class EpisodeAdapter(
         val btnPlay: ImageView = view.findViewById(R.id.btn_play)
         val tvDislikeIndicator: TextView = view.findViewById(R.id.tv_dislike_indicator)
         val tvCachedIndicator: TextView = view.findViewById(R.id.tv_cached_indicator)
+        val tvVirtualIndicator: TextView = view.findViewById(R.id.tv_virtual_indicator)
         val tvSubtitleIndicator: TextView = view.findViewById(R.id.tv_subtitle_indicator)
         val tvNoPreprocessIndicator: TextView = view.findViewById(R.id.tv_no_preprocess_indicator)
         val tvPlayingIndicator: TextView = view.findViewById(R.id.tv_playing_indicator)

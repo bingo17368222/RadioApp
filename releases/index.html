@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.123 安装</title>
+<title>RadioApp v3.2.124 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,18 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.123</div>
+  <div class="version">v3.2.124</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.124</h3>
+    <ul>
+      <li>新增节假日/调休日历（内置 2026+2027 放假日与调休上班日，来源 holiday-cn 整理的国务院办公厅通知），工作日判定统一收敛到 WorkdayCalendar 单一入口，替换原来 3 处各写各的「只看周几」</li>
+      <li>周一到周五的法定节假日/调休放假自动打「无需预处理」，与周末同口径；被调休成上班的周六周日不再误判为周末</li>
+      <li>自动标记与手动标记分离：自动标记单独记账，规则切换只重判自动部分，手动标记/手动取消一律不动；存量里按周六周日打错的自动标记会自动纠正</li>
+      <li>新增「调休虚拟节目单」：工作日但源站给的是周末式大时段整档文件时，按工作日模板（时段+标题）生成虚拟条目，按墙钟映射到源档区间，跨两个文件自动拼成一条，列表标注「调休虚拟」</li>
+      <li>虚拟条目使用独立 ID 与独立缓存文件名，不与源站真实条目共用；源档按普通整档缓存（占名额、参与容量清理、不用完即删），虚拟条目在本地用 MediaExtractor+MediaMuxer 按样本边界切/拼成独立文件</li>
+      <li>虚拟条目纳入播放计划（含未来 30 天补满与兜底池）；本地切/拼失败标「缓存异常」（48 小时红色徽标）并允许流式回退源档播放；源站无对应音频的时段标为无音频不伪造；下载前检查剩余空间，空间不足不启动并记日志</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.123</h3>
     <ul>
@@ -207,7 +218,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.123.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.124.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

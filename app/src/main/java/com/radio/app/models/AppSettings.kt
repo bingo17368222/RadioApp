@@ -125,6 +125,11 @@ class AppSettings private constructor() {
     var noPreprocessEpisodes: MutableSet<String> = mutableSetOf()
     // v3.1.2: 用户手动取消"无需预处理"的节目集合，自动标记时跳过这些节目
     var manuallyUnmarkedNoPreprocess: MutableSet<String> = mutableSetOf()
+    // v3.2.124: 自动标记来源单独记账（按 WorkdayCalendar 判定写入），规则切换时只重判这一部分，
+    // 手动标记/手动取消一律不动。noPreprocessEpisodes 仍是 26 处读取方的唯一入口，保持兼容。
+    var autoMarkedNoPreprocess: MutableSet<String> = mutableSetOf()
+    // v3.2.124: 用户手动标记（长按菜单）的节目集合，自动规则永远不覆盖、不删除
+    var manuallyMarkedNoPreprocess: MutableSet<String> = mutableSetOf()
 
     /** Gson 安全访问：确保字段不为 null */
     fun safeSubtitleSize(): String = subtitleSize ?: SUBTITLE_MEDIUM
@@ -220,6 +225,17 @@ class AppSettings private constructor() {
             for (i in 0 until muArr.length()) {
                 manuallyUnmarkedNoPreprocess.add(muArr.getString(i))
             }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        // v3.2.124: Load auto-marked / manually-marked provenance sets
+        try {
+            val autoArr = JSONArray(prefs.getString("auto_marked_no_preprocess", "[]") ?: "[]")
+            autoMarkedNoPreprocess.clear()
+            for (i in 0 until autoArr.length()) autoMarkedNoPreprocess.add(autoArr.getString(i))
+            val manualArr = JSONArray(prefs.getString("manually_marked_no_preprocess", "[]") ?: "[]")
+            manuallyMarkedNoPreprocess.clear()
+            for (i in 0 until manualArr.length()) manuallyMarkedNoPreprocess.add(manualArr.getString(i))
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -371,6 +387,13 @@ class AppSettings private constructor() {
             val muArr = JSONArray()
             for (ep in manuallyUnmarkedNoPreprocess) muArr.put(ep)
             putString("manually_unmarked_no_preprocess", muArr.toString())
+            // v3.2.124: Save provenance sets
+            val autoArr = JSONArray()
+            for (ep in autoMarkedNoPreprocess) autoArr.put(ep)
+            putString("auto_marked_no_preprocess", autoArr.toString())
+            val manualArr = JSONArray()
+            for (ep in manuallyMarkedNoPreprocess) manualArr.put(ep)
+            putString("manually_marked_no_preprocess", manualArr.toString())
             apply()
         }
     }
@@ -381,22 +404,20 @@ class AppSettings private constructor() {
             noPreprocessEpisodes.remove(episodeId)
             // v3.1.2: 用户手动取消"无需预处理"，记录到手动取消集合，防止自动重新标记
             manuallyUnmarkedNoPreprocess.add(episodeId)
+            // v3.2.124: 手动取消优先——从自动/手动来源集合中都移除，规则重判不得再打回
+            autoMarkedNoPreprocess.remove(episodeId)
+            manuallyMarkedNoPreprocess.remove(episodeId)
             false
         } else {
             noPreprocessEpisodes.add(episodeId)
             // v3.1.2: 用户手动标记"无需预处理"，从手动取消集合中移除
             manuallyUnmarkedNoPreprocess.remove(episodeId)
+            // v3.2.124: 记为手动标记，规则切换时一律不动
+            manuallyMarkedNoPreprocess.add(episodeId)
+            autoMarkedNoPreprocess.remove(episodeId)
             true
         }
-        val npArr = JSONArray()
-        for (ep in noPreprocessEpisodes) npArr.put(ep)
-        val muArr = JSONArray()
-        for (ep in manuallyUnmarkedNoPreprocess) muArr.put(ep)
-        val prefs = context.getSharedPreferences("radio_app_settings", Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString("no_preprocess_episodes", npArr.toString())
-            .putString("manually_unmarked_no_preprocess", muArr.toString())
-            .apply()
+        persistNoPreprocess(context)
         return nowMarked
     }
 
@@ -411,21 +432,152 @@ class AppSettings private constructor() {
 
     /**
      * v2.4.138: Mark an episode as "no preprocessing needed" without toggling.
-     * Used for automatic weekday/weekend rules.
-     * v3.1.2: 如果用户已手动取消该节目的"无需预处理"标记，则跳过自动标记。
+     * v3.2.124: 改为按"手动标记"处理（保留给需要显式人工标记的调用方）；
+     * 自动规则改用 [markAutoNoPreprocessBatch]，两者来源分开记账。
      */
     fun markNoPreprocess(context: Context, episodeId: String) {
-        if (noPreprocessEpisodes.contains(episodeId)) return
-        // v3.1.2: 尊重用户的手动取消，不再自动标记
         if (manuallyUnmarkedNoPreprocess.contains(episodeId)) {
             Log.d("AppSettings", "markNoPreprocess: SKIP $episodeId — user manually unmarked")
             return
         }
         noPreprocessEpisodes.add(episodeId)
-        val npArr = org.json.JSONArray()
+        manuallyMarkedNoPreprocess.add(episodeId)
+        autoMarkedNoPreprocess.remove(episodeId)
+        persistNoPreprocess(context)
+    }
+
+    /**
+     * v3.2.124: 按 WorkdayCalendar 规则自动标记「无需预处理」。
+     * 只写 auto 来源集合 + 主集合；用户手动取消/手动标记的节目一律跳过。
+     * @return 本次新增标记的数量
+     */
+    fun markAutoNoPreprocessBatch(context: Context, episodeIds: Collection<String>): Int {
+        var added = 0
+        for (id in episodeIds) {
+            if (id.isBlank()) continue
+            if (manuallyUnmarkedNoPreprocess.contains(id)) {
+                Log.d("AppSettings", "markAutoNoPreprocessBatch: SKIP $id — user manually unmarked")
+                continue
+            }
+            if (manuallyMarkedNoPreprocess.contains(id)) continue
+            if (!autoMarkedNoPreprocess.contains(id)) {
+                autoMarkedNoPreprocess.add(id)
+                added++
+            }
+            noPreprocessEpisodes.add(id)
+        }
+        if (added > 0) persistNoPreprocess(context)
+        return added
+    }
+
+    /**
+     * v3.2.124: 按新日历重判"自动标记"部分——只处理 autoMarkedNoPreprocess 里的节目，
+     * 手动标记/手动取消集合完全不动。返回被撤销的自动标记数量。
+     */
+    fun reconcileAutoNoPreprocess(context: Context): Int {
+        val autoSnapshot = autoMarkedNoPreprocess.toList()
+        var removed = 0
+        for (id in autoSnapshot) {
+            val date = dateOfEpisodeId(id)
+            if (date == null) {
+                Log.d("AppSettings", "reconcileAutoNoPreprocess: $id 无法解析日期，保留自动标记")
+                continue
+            }
+            if (!com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)) {
+                autoMarkedNoPreprocess.remove(id)
+                if (!manuallyMarkedNoPreprocess.contains(id) &&
+                    !manuallyUnmarkedNoPreprocess.contains(id)
+                ) {
+                    noPreprocessEpisodes.remove(id)
+                }
+                removed++
+            }
+        }
+        if (removed > 0) {
+            persistNoPreprocess(context)
+            Log.i("AppSettings", "reconcileAutoNoPreprocess: 按新日历撤销 $removed 条自动标记（手动标记未动）")
+        }
+        return removed
+    }
+
+    /** v3.2.124: 同 [reconcileAutoNoPreprocess]，但只重判给定这批节目。 */
+    fun reconcileAutoNoPreprocessForIds(context: Context, episodeIds: Collection<String>): Int {
+        var removed = 0
+        for (id in episodeIds) {
+            if (id.isBlank() || !autoMarkedNoPreprocess.contains(id)) continue
+            val date = dateOfEpisodeId(id) ?: continue
+            if (!com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)) {
+                autoMarkedNoPreprocess.remove(id)
+                if (!manuallyMarkedNoPreprocess.contains(id) &&
+                    !manuallyUnmarkedNoPreprocess.contains(id)
+                ) {
+                    noPreprocessEpisodes.remove(id)
+                }
+                removed++
+            }
+        }
+        if (removed > 0) persistNoPreprocess(context)
+        return removed
+    }
+
+    /**
+     * v3.2.124: 存量纠正——旧版只按"周六/周日"自动打标记，且与手动标记混在同一集合里，
+     * 无法逐条区分来源。这里只纠正"历史上被自动打错"的那一类：日期是周六/周日、
+     * 但按新日历其实是调休上班日（工作日）的标记。
+     * 用户手动取消集合不参与；手动标记在旧版里也无来源信息，故该口径最保守。
+     * @return 被撤销的条数
+     */
+    fun migrateLegacyWeekendAutoMarks(context: Context): Int {
+        var removed = 0
+        val snapshot = noPreprocessEpisodes.toList()
+        for (id in snapshot) {
+            if (manuallyMarkedNoPreprocess.contains(id) || manuallyUnmarkedNoPreprocess.contains(id)) continue
+            val date = dateOfEpisodeId(id) ?: continue
+            if (!isWeekendDate(date)) continue
+            if (!com.radio.app.utils.WorkdayCalendar.isNonWorkday(date)) {
+                noPreprocessEpisodes.remove(id)
+                autoMarkedNoPreprocess.remove(id)
+                removed++
+                Log.i("AppSettings", "migrateLegacyWeekendAutoMarks: 撤销存量周末自动标记 $id (date=$date 实为调休上班日)")
+            }
+        }
+        if (removed > 0) persistNoPreprocess(context)
+        return removed
+    }
+
+    private fun isWeekendDate(date: String): Boolean {
+        return try {
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+            fmt.isLenient = false
+            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            cal.time = fmt.parse(date) ?: return false
+            val dow = cal.get(java.util.Calendar.DAY_OF_WEEK)
+            dow == java.util.Calendar.SATURDAY || dow == java.util.Calendar.SUNDAY
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun dateOfEpisodeId(id: String): String? {
+        return Regex("(\\d{4}-\\d{2}-\\d{2})").find(id)?.groupValues?.getOrNull(1)
+    }
+
+    private fun persistNoPreprocess(context: Context) {
+        val npArr = JSONArray()
         for (ep in noPreprocessEpisodes) npArr.put(ep)
-        val prefs = context.getSharedPreferences("radio_app_settings", Context.MODE_PRIVATE)
-        prefs.edit().putString("no_preprocess_episodes", npArr.toString()).apply()
+        val muArr = JSONArray()
+        for (ep in manuallyUnmarkedNoPreprocess) muArr.put(ep)
+        val autoArr = JSONArray()
+        for (ep in autoMarkedNoPreprocess) autoArr.put(ep)
+        val manualArr = JSONArray()
+        for (ep in manuallyMarkedNoPreprocess) manualArr.put(ep)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString("no_preprocess_episodes", npArr.toString())
+            .putString("manually_unmarked_no_preprocess", muArr.toString())
+            .putString("auto_marked_no_preprocess", autoArr.toString())
+            .putString("manually_marked_no_preprocess", manualArr.toString())
+            .apply()
     }
 
     fun addDislikedEpisode(context: Context, episodeId: String, stationId: String? = null, title: String? = null) {
