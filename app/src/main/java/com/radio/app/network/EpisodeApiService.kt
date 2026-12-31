@@ -93,6 +93,20 @@ class EpisodeApiService private constructor() {
         fun onError(error: String)
     }
 
+    /**
+     * v3.2.132: 节目单拉取结果——把「鉴权失败 / 格式非法 / 网络失败」与「确实没有数据」分开。
+     * 源站鉴权失败时同样返回 HTTP 200，只在 body 里给 {"code":-2,"msg":"sign签名校验失败","success":false}，
+     * 若只看状态码就会变成「空列表」，界面上表现为「该日期暂无节目数据」——这正是本类要消除的假象。
+     */
+    class EpisodeFetch(
+        val episodes: List<Episode>?,
+        val authFailed: Boolean = false,
+        val message: String? = null
+    )
+
+    /** body 级错误类型。 */
+    private enum class BodyError { AUTH, BAD_FORMAT }
+
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
 
     // v3.1.259-fix: 当前播放节目当天日期（yyyy-MM-dd）。用于把接口内"今天/未来"判定基准
@@ -137,17 +151,60 @@ class EpisodeApiService private constructor() {
         }
     }
 
+    /**
+     * v3.2.132: 在 HTTP 层之上再判一次 body 的 code / success。
+     * 源站鉴权失败走 [BodyError.AUTH]（不是「暂无数据」），格式不对走 [BodyError.BAD_FORMAT]，
+     * 网络/超时/非 200 三者都返回 body=null 且 error=null（沿用 v3.2.131「按无数据处理」的口径）。
+     */
+    private fun httpGetChecked(urlStr: String): Triple<String?, BodyError?, String?> {
+        val body = httpGet(urlStr)
+            ?: return Triple(null, null, "请求失败（网络/超时/HTTP 非 200）")
+        val t = body.trim()
+        if (!t.startsWith("{")) {
+            return Triple(null, BodyError.BAD_FORMAT, "响应非 JSON：${t.take(60)}")
+        }
+        val obj = try {
+            JSONObject(t)
+        } catch (e: Exception) {
+            return Triple(null, BodyError.BAD_FORMAT, "JSON 解析失败：${e.message}")
+        }
+        val hasCode = obj.has("code")
+        val code = if (hasCode) obj.optInt("code", 0) else 0
+        val success = if (obj.has("success")) obj.optBoolean("success", true) else true
+        val msg = obj.optString("msg", "")
+        if ((hasCode && code != 0) || !success) {
+            val authLike = code == -2 || msg.contains("sign", true) || msg.contains("签名") ||
+                msg.contains("鉴权") || msg.contains("auth", true) || msg.contains("token", true)
+            val detail = "code=$code success=$success msg=$msg"
+            return Triple(null, if (authLike) BodyError.AUTH else BodyError.BAD_FORMAT, detail)
+        }
+        return Triple(body, null, null)
+    }
+
+    private fun describeBodyError(err: BodyError?): String = when (err) {
+        BodyError.AUTH -> "源站鉴权失败"
+        BodyError.BAD_FORMAT -> "源站返回格式非法"
+        null -> "请求失败"
+    }
+
     fun getEpisodesByDate(stationId: String, dateStr: String, callback: ApiCallback<List<Episode>>) {
         executor.execute {
             try {
-                val episodes = fetchEpisodesByDateSync(stationId, dateStr)
-                if (episodes != null) {
-                    // v3.2.131: 历史日期下限彻底放开后，1900/1970 这类极早日期远端通常没有排期
-                    //（HTTP 非 200 → 空列表）。「没有数据」不再走错误通道，直接回空列表让页面
-                    // 按空态展示，避免弹出「该日期暂无节目数据」这类请求错误提示。
-                    callback.onSuccess(episodes)
-                } else {
-                    callback.onError("获取节目失败")
+                val result = fetchEpisodesDetailed(stationId, dateStr)
+                val episodes = result.episodes
+                when {
+                    // v3.2.131: 历史日期下限放开后，1900/1970 这类极早日期远端通常没有排期，
+                    // 「确实没有数据」仍回空列表让页面按空态展示。
+                    episodes != null -> callback.onSuccess(episodes)
+                    // v3.2.132: 鉴权失败不再伪装成「暂无数据」——走错误通道并把原因带到界面。
+                    result.authFailed -> {
+                        Log.e(TAG, "getEpisodesByDate: 源站鉴权失败 station=$stationId date=$dateStr ${result.message}")
+                        callback.onError(result.message ?: "源站鉴权失败，暂无法获取节目单")
+                    }
+                    else -> {
+                        Log.e(TAG, "getEpisodesByDate: 请求失败 station=$stationId date=$dateStr ${result.message}")
+                        callback.onError(result.message ?: "获取节目失败")
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "getEpisodesByDate failed", e)
@@ -156,16 +213,22 @@ class EpisodeApiService private constructor() {
         }
     }
 
+    /** 同步获取指定日期的节目列表（在后台线程中调用）；失败返回 null。 */
+    fun fetchEpisodesByDateSync(stationId: String, dateStr: String): List<Episode>? =
+        fetchEpisodesDetailed(stationId, dateStr).episodes
+
     /**
-     * 同步获取指定日期的节目列表（在后台线程中调用）
+     * v3.2.132: 带错误分类的拉取入口——区分「鉴权失败 / 格式非法 / 网络失败」与「确实没有数据」。
      */
-    fun fetchEpisodesByDateSync(stationId: String, dateStr: String): List<Episode>? {
+    fun fetchEpisodesDetailed(stationId: String, dateStr: String): EpisodeFetch {
         try {
-            val cid = STATION_TO_CID[stationId] ?: return null
+            val cid = STATION_TO_CID[stationId]
+                ?: return EpisodeFetch(null, message = "未知电台：$stationId")
 
             val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
             dateFormat.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
-            val targetDate = dateFormat.parse(dateStr) ?: return null
+            val targetDate = dateFormat.parse(dateStr)
+                ?: return EpisodeFetch(null, message = "日期无法解析：$dateStr")
 
             val targetCal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai"))
             targetCal.time = targetDate
@@ -198,11 +261,21 @@ class EpisodeApiService private constructor() {
             val now = Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai"))
             val nowTimestamp = now.timeInMillis / 1000
 
-            val episodes = if (isToday) {
+            val fetched = if (isToday) {
                 fetchTodayWithVod(cid, stationId, dateStr, nowTimestamp)
             } else {
                 val timestamp = targetCal.timeInMillis / 1000
                 fetchVodPrograms(cid, stationId, dateStr, timestamp)
+            }
+            val episodes = fetched.episodes
+            if (episodes == null) {
+                // v3.2.132: 鉴权失败/格式非法已在上层按错误通道处理，这里不再打 WorkdayCalendar 标记
+                Log.e(
+                    TAG,
+                    "fetchEpisodesDetailed: station=$stationId date=$dateStr ${fetched.message}" +
+                        if (fetched.authFailed) "（鉴权失败，非「暂无数据」）" else ""
+                )
+                return fetched
             }
 
             // v3.2.124: 节假日/调休统一判定（WorkdayCalendar 单一入口），替换原来的固定周几判定。
@@ -233,29 +306,46 @@ class EpisodeApiService private constructor() {
             // v3.2.124: 工作日 + 源站给的是周末式大时段打包 → 生成「调休虚拟节目单」。
             // 不满足条件（非工作日 / 结构匹配 / 无模板）时原样返回。
             return try {
-                if (episodes.isNullOrEmpty()) {
-                    episodes
+                if (episodes.isEmpty()) {
+                    EpisodeFetch(episodes)
                 } else {
-                    com.radio.app.utils.VirtualSchedule.augment(appContext, stationId, dateStr, episodes)
+                    EpisodeFetch(com.radio.app.utils.VirtualSchedule.augment(appContext, stationId, dateStr, episodes))
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "fetchEpisodesByDateSync: VirtualSchedule.augment 失败", e)
-                episodes
+                Log.w(TAG, "fetchEpisodesDetailed: VirtualSchedule.augment 失败", e)
+                EpisodeFetch(episodes)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "fetchEpisodesByDateSync failed for $stationId $dateStr", e)
-            return null
+            Log.e(TAG, "fetchEpisodesDetailed failed for $stationId $dateStr", e)
+            return EpisodeFetch(null, message = e.message ?: "获取节目失败")
         }
     }
 
     /**
      * 今天：获取节目列表，已过时间的节目尝试用VOD API获取回放URL
      */
-    private fun fetchTodayWithVod(cid: Int, stationId: String, dateStr: String, nowTimestamp: Long): List<Episode> {
-        val json = httpGet("$API_BASE/getAuth/live/channel/program/$cid") ?: return emptyList()
+    private fun fetchTodayWithVod(cid: Int, stationId: String, dateStr: String, nowTimestamp: Long): EpisodeFetch {
+        val url = "$API_BASE/getAuth/live/channel/program/$cid"
+        val checked = httpGetChecked(url)
+        val body = checked.first
+        if (body == null) {
+            val bodyErr = checked.second
+            if (bodyErr != null) {
+                // v3.2.132: 鉴权失败/格式非法 → 错误通道，不当「暂无数据」
+                Log.e(TAG, "fetchTodayWithVod: ${describeBodyError(bodyErr)} url=$url ${checked.third}")
+                return EpisodeFetch(
+                    null,
+                    bodyErr == BodyError.AUTH,
+                    "${describeBodyError(bodyErr)}：${checked.third}"
+                )
+            }
+            // v3.2.131 口径：网络/超时/非 200 仍按无数据处理，不打断节目单展示
+            Log.w(TAG, "fetchTodayWithVod: 请求失败（${checked.third}），按无数据处理 url=$url")
+            return EpisodeFetch(emptyList())
+        }
         try {
-            val obj = JSONObject(json)
-            val programs = obj.optJSONArray("programs") ?: return emptyList()
+            val obj = JSONObject(body)
+            val programs = obj.optJSONArray("programs") ?: return EpisodeFetch(emptyList())
             val stationName = getStationName(stationId)
             val streamUrl = STATION_STREAM_URLS[stationId] ?: ""
             val episodes = mutableListOf<Episode>()
@@ -328,10 +418,10 @@ class EpisodeApiService private constructor() {
                 }
                 episodes.add(ep)
             }
-            return episodes
+            return EpisodeFetch(episodes)
         } catch (e: Exception) {
             Log.e(TAG, "fetchTodayWithVod failed", e)
-            return emptyList()
+            return EpisodeFetch(emptyList())
         }
     }
 
@@ -358,9 +448,14 @@ class EpisodeApiService private constructor() {
                     downloadUrl != null && downloadUrl.length() > 0 -> downloadUrl.getString(0)
                     else -> null
                 }
-                if (url != null) {
-                    Log.d(TAG, "Found VOD url: $url for title=$title")
-                    return url
+                // v3.2.132: 畸形 playUrl（含 [ ] " 空格等）一律当无音频，不发请求也不提取文件名
+                val safeUrl = com.radio.app.utils.PlayUrlSanity.sanitize(url)
+                if (url != null && safeUrl == null) {
+                    Log.w(TAG, "tryFetchVodUrl: 过滤畸形地址 title=$title url=${url.take(120)}")
+                }
+                if (safeUrl != null) {
+                    Log.d(TAG, "Found VOD url: $safeUrl for title=$title")
+                    return safeUrl
                 }
             }
         } catch (e: Exception) {
@@ -369,18 +464,29 @@ class EpisodeApiService private constructor() {
         return null
     }
 
-    private fun fetchVodPrograms(cid: Int, stationId: String, dateStr: String, timestamp: Long): List<Episode> {
+    private fun fetchVodPrograms(cid: Int, stationId: String, dateStr: String, timestamp: Long): EpisodeFetch {
         val url = "$API_BASE/getAuth/vod/program/$cid/$timestamp"
         Log.d(TAG, "fetchVodPrograms: $url (dateStr=$dateStr, timestamp=$timestamp)")
-        val json = httpGet(url)
-        if (json == null) {
-            Log.e(TAG, "fetchVodPrograms: HTTP request failed for $url")
-            return emptyList()
+        val checked = httpGetChecked(url)
+        val body = checked.first
+        if (body == null) {
+            val bodyErr = checked.second
+            if (bodyErr != null) {
+                // v3.2.132: 鉴权失败（HTTP 200 + body code:-2）必须走错误通道，不能变成「暂无节目数据」
+                Log.e(TAG, "fetchVodPrograms: ${describeBodyError(bodyErr)} url=$url ${checked.third}")
+                return EpisodeFetch(
+                    null,
+                    bodyErr == BodyError.AUTH,
+                    "${describeBodyError(bodyErr)}：${checked.third}"
+                )
+            }
+            Log.e(TAG, "fetchVodPrograms: 请求失败（${checked.third}），按无数据处理 url=$url")
+            return EpisodeFetch(emptyList())
         }
-        Log.d(TAG, "fetchVodPrograms: response length=${json.length}")
+        Log.d(TAG, "fetchVodPrograms: response length=${body.length}")
         try {
-            val obj = JSONObject(json)
-            val programs = obj.optJSONArray("programs") ?: return emptyList()
+            val obj = JSONObject(body)
+            val programs = obj.optJSONArray("programs") ?: return EpisodeFetch(emptyList())
             val stationName = getStationName(stationId)
             val episodes = mutableListOf<Episode>()
             for (i in 0 until programs.length()) {
@@ -394,10 +500,15 @@ class EpisodeApiService private constructor() {
                 val timeStr = timeFormat.format(java.util.Date(beginTime))
                 val playUrl = prog.optJSONArray("playUrl")
                 val downloadUrl = prog.optJSONArray("downloadUrl")
-                val replayUrl = when {
+                val rawUrl = when {
                     playUrl != null && playUrl.length() > 0 -> playUrl.getString(0)
                     downloadUrl != null && downloadUrl.length() > 0 -> downloadUrl.getString(0)
                     else -> null
+                }
+                // v3.2.132: 2017-09~2018 的畸形 playUrl（http://host/["/2017...m4a"]）一律当无音频
+                val replayUrl = com.radio.app.utils.PlayUrlSanity.sanitize(rawUrl)
+                if (rawUrl != null && replayUrl == null) {
+                    Log.w(TAG, "fetchVodPrograms: 过滤畸形地址 date=$dateStr title=$title url=${rawUrl.take(120)}")
                 }
                 val ep = Episode().apply {
                     id = "$stationId-$dateStr-$i"
@@ -423,10 +534,10 @@ class EpisodeApiService private constructor() {
                 }
                 episodes.add(ep)
             }
-            return episodes
+            return EpisodeFetch(episodes)
         } catch (e: Exception) {
             Log.e(TAG, "Parse VOD programs failed", e)
-            return emptyList()
+            return EpisodeFetch(emptyList())
         }
     }
 

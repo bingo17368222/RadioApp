@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.131 安装</title>
+<title>RadioApp v3.2.132 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,20 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.131</div>
+  <div class="version">v3.2.132</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.132</h3>
+    <ul>
+      <li>节假日表可远程更新：启动时后台依次尝试「第三方节假日 API → 仓库 config/holidays.json（raw.githubusercontent 与 jsdelivr 两个地址轮流）→ 内置表」，任一级失败/格式非法/校验不过即整份降级，全程后台线程不阻塞启动，超时 6 秒连接 / 8 秒读取</li>
+      <li>新增仓库根目录 config/holidays.json：把 2016～2027 内置数据原样导出为结构化 JSON，每天带 sourceUrl（国务院办公厅当年节假日安排通知）与 checkedAt（核对日期）</li>
+      <li>整份校验：年份必须匹配、放假日净增天数 10～15 天、调休上班日 0～8 天、日期可严格解析且在目标年份内、只接受加密传输（https）；任一条不过即弃用该来源</li>
+      <li>拉取成功落本地缓存，7 天内不再联网；离线且远程全失败时直接用缓存，缓存也没有才用内置表</li>
+      <li>新增 logs/holiday_remote.log，分开记录「请求失败（超时/网络/HTTP 码）」「返回格式非法」「校验未通过（含具体规则）」「命中缓存」「最终使用内置表」</li>
+      <li>修复源站鉴权失败被伪装成「该日期暂无节目数据」：源站鉴权失败同样返回 HTTP 200，只在 body 给 {"code":-2,...}，现在识别 body 的 code/success，非成功码走错误通道并记清是鉴权失败还是确实无数据</li>
+      <li>无音频提示分情况：已播完的历史节目提示「该节目为历史存档，源站未保留音频」，只有确实没播完的才提示「尚未结束」</li>
+      <li>过滤畸形播放地址：源站 2017-09～2018 年的 playUrl 返回「主机名后直接拼接方括号数组原文」的怪串，含方括号、引号、空格一律视为非法，按无音频处理，不发请求也不提取怪文件名</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.131</h3>
     <ul>
@@ -292,7 +305,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.131.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.132.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

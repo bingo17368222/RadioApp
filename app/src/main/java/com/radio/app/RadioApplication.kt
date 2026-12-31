@@ -256,6 +256,14 @@ class RadioApplication : Application() {
             android.util.Log.e("RadioApplication", "v3.2.124: WorkdayCalendar 初始化失败: ${e.message}")
         }
 
+        // v3.2.132: 节假日表远程更新（三级降级：第三方 API → 仓库 config/holidays.json → 内置表），
+        // 全程后台线程，失败不影响启动；拉取结果落本地缓存，离线时直接用缓存。
+        try {
+            com.radio.app.utils.HolidayRemoteSync.start(this)
+        } catch (e: Exception) {
+            android.util.Log.e("RadioApplication", "v3.2.132: 节假日表远程更新启动失败: ${e.message}")
+        }
+
         // v2.4.52: Kill :subtitle process if APK version changed.
         // The :subtitle process (SubtitleGeneratorService) survives APK updates.
         // Once .so is loaded, it can't be unloaded. We must kill the process

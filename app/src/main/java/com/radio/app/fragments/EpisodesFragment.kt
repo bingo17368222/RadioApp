@@ -620,10 +620,24 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
 
     override fun onEpisodeClick(episode: Episode) {
         val audioUrl = episode.audioUrl
-        if (audioUrl.isNullOrBlank()) {
-            // v3.2.124: 虚拟节目在工作日模板里找不到源站音频时，明确提示该时段无音频，不伪造
-            val msg = if (com.radio.app.utils.VirtualSchedule.isVirtualId(episode.id))
-                "该时段源站无对应音频" else "该节目直播尚未结束，暂无回放音频"
+        // v3.2.132: 畸形地址（源站 2017-09~2018 的 playUrl 形如 http://host/["/2017...m4a"]）
+        // 当作无音频处理——不发请求，也不提取怪文件名。
+        val malformed = !audioUrl.isNullOrBlank() &&
+            !com.radio.app.utils.PlayUrlSanity.isValid(audioUrl)
+        if (audioUrl.isNullOrBlank() || malformed) {
+            // v3.2.132: 无音频提示分两种——已播完的历史存档 vs 确实还没播完
+            val msg = when {
+                // v3.2.124: 虚拟节目在工作日模板里找不到源站音频
+                com.radio.app.utils.VirtualSchedule.isVirtualId(episode.id) -> "该时段源站无对应音频"
+                isHistoricalEpisode(episode) -> "该节目为历史存档，源站未保留音频"
+                else -> "该节目直播尚未结束，暂无回放音频"
+            }
+            if (malformed) {
+                android.util.Log.w(
+                    "EpisodesFragment",
+                    "[v3.2.132] 畸形音频地址已按无音频处理：id=${episode.id} title='${episode.title}' url=${audioUrl?.take(120)}"
+                )
+            }
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             return
         }
@@ -658,6 +672,36 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
             putExtra("fresh_launch_ts", System.currentTimeMillis())
         }
         startActivity(intent)
+    }
+
+    /**
+     * v3.2.132: 该节目是否属于「已经播完的历史存档」。
+     *
+     * 判定顺序：结束时间（缺失时用开始时间）早于当前时间 2 小时以上 → 历史；
+     * 完全没有时间戳时退化为比较播出日期字符串（早于今天即历史）。
+     * 用于把「历史节目源站没留音频」和「今天这档还没播完」两种无音频情况区分开——
+     * 2016~2022 年的节目显然属于前者，继续提示「直播尚未结束」是错的。
+     */
+    private fun isHistoricalEpisode(episode: Episode): Boolean {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        val now = System.currentTimeMillis()
+        var end = episode.endTime
+        if (end <= 0) end = episode.startTime
+        if (end <= 0 && episode.broadcastAt.isNotBlank()) {
+            end = try {
+                val fmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US)
+                fmt.timeZone = tz
+                fmt.parse(episode.broadcastAt)?.time ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+        }
+        if (end > 0) return end + 2 * 3600_000L < now
+        val dateStr = episode.broadcastAt.take(10)
+        if (!Regex("\\d{4}-\\d{2}-\\d{2}").matches(dateStr)) return false
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        today.timeZone = tz
+        return dateStr < today.format(java.util.Date(now))
     }
 
     override fun onEpisodeLongClick(episode: Episode) {

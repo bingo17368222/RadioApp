@@ -172,7 +172,8 @@ class EpisodeAdapter(
             holder.tvTitle.setTypeface(null, android.graphics.Typeface.NORMAL)
             holder.tvPlayingIndicator.visibility = View.GONE
             holder.btnPlay.clearColorFilter()
-            if (episode.audioUrl.isNullOrBlank()) {
+            // v3.2.132: 畸形地址（含 [ ] " 空格等）等同无音频，不显示「可播放」图标
+            if (!com.radio.app.utils.PlayUrlSanity.isValid(episode.audioUrl)) {
                 holder.btnPlay.setImageResource(android.R.drawable.ic_menu_info_details)
             } else {
                 holder.btnPlay.setImageResource(android.R.drawable.ic_media_play)
@@ -180,15 +181,17 @@ class EpisodeAdapter(
         }
 
         // 检查是否已缓存
-        val cacheFileName = try {
-            val url = java.net.URL(episode.audioUrl)
+        // v3.2.132: 畸形地址不当缓存文件名（否则会提取出带引号方括号的怪名字）
+        val safeAudioUrl = com.radio.app.utils.PlayUrlSanity.sanitize(episode.audioUrl)
+        val cacheFileName = if (safeAudioUrl == null) "" else try {
+            val url = java.net.URL(safeAudioUrl)
             url.path.substringAfterLast("/")
         } catch (e: Exception) {
-            episode.audioUrl.substringAfterLast("/")
+            safeAudioUrl.substringAfterLast("/")
         }
         // [v2.1.1] Use centralized cache dir from RadioApplication
         val cacheFile = java.io.File(com.radio.app.RadioApplication.getEpisodesCacheDir(ctx), cacheFileName)
-        val isCached = cacheFile.exists() && cacheFile.length() > 1024
+        val isCached = cacheFileName.isNotBlank() && cacheFile.exists() && cacheFile.length() > 1024
         // v3.2.118: 第三态「缓存异常」——源文件结构损坏（缺 moov 等）已被判坏。
         // 与文件存在性解耦：文件可能已被删除腾空间，只要坏文件标记仍在有效期内就显示这一态；
         // 优先级高于「已缓存 / 缓存 5 分钟」——那个文件根本放不出来，不能再给用户"已备好"的错觉。

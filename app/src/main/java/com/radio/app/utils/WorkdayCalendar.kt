@@ -14,6 +14,10 @@ import java.util.TimeZone
 /**
  * v3.2.124: 工作日/节假日统一判定（全项目唯一入口）。
  * v3.2.125: 表覆盖范围由「当年+次年」扩展到 2016–2027 共 12 年，历史日期同样参与判定。
+ * v3.2.132: 内置表可被远程表覆盖/补充——启动时由 [HolidayRemoteSync] 依次尝试
+ *            第三方节假日 API → 仓库 config/holidays.json（raw.githubusercontent / jsdelivr 轮流）
+ *            → 内置表，任一级校验不过即整份降级；拉取成功落本地缓存，离线直接用缓存。
+ *            远程年份与内置年份取并集参与判定，因此 2028 起不再必然退回「只按周几判定」。
  *
  * 背景：此前"是否工作日"只看固定周几（EpisodeApiService / RadioPlaybackService 共 3 处各写各的），
  * 周六周日一律当休息日，法定节假日、调休上班日全部判错：
@@ -323,8 +327,69 @@ object WorkdayCalendar {
         )
     }
 
-    /** 表覆盖的年份。 */
+    /** 表覆盖的年份（内置部分）。 */
     val COVERED_YEARS: List<Int> = (2016..2027).toList()
+
+    // ===================== v3.2.132: 远程表覆盖层 =====================
+    // 内置表之外，允许由 HolidayRemoteSync 覆盖/补充（来源：第三方 API 或仓库 config/holidays.json）。
+    // 覆盖层按日期精确覆盖内置值，年份取并集；表外年份仍然只按周几判定。
+
+    @Volatile
+    private var remoteOffDays: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var remoteMakeupWorkdays: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var remoteYears: Set<Int> = emptySet()
+
+    /** 当前生效来源：builtin / api(...) / repo(...) / cache(...)，写进日志便于排查。 */
+    @Volatile
+    var activeSource: String = "builtin"
+        private set
+
+    /** 内置 + 远程覆盖的年份并集（升序）。 */
+    fun coveredYears(): List<Int> {
+        if (remoteYears.isEmpty()) return COVERED_YEARS
+        return (COVERED_YEARS + remoteYears).distinct().sorted()
+    }
+
+    /** 该年份是否有表数据（内置或远程覆盖）。 */
+    private fun isCovered(year: Int): Boolean =
+        COVERED_YEARS.contains(year) || remoteYears.contains(year)
+
+    /**
+     * v3.2.132: 应用远程/缓存的节假日表（按日期覆盖内置值），并打一行生效日志。
+     * 由 HolidayRemoteSync 在后台线程调用；只做纯内存替换，不影响调用方。
+     */
+    fun applyRemoteTable(
+        offDays: Map<String, String>,
+        makeupWorkdays: Map<String, String>,
+        years: Set<Int>,
+        origin: String
+    ) {
+        if (offDays.isEmpty() && makeupWorkdays.isEmpty()) return
+        remoteOffDays = offDays
+        remoteMakeupWorkdays = makeupWorkdays
+        remoteYears = years
+        activeSource = origin
+        synchronized(fallbackYearsLogged) { fallbackYearsLogged.clear() }
+        val years0 = coveredYears()
+        val msg = "[WorkdayCalendar] 节假日表已更新 来源=$origin " +
+            "远程年份=${years.sorted()} 覆盖年份=${years0.first()}-${years0.last()} " +
+            "放假日=${offDays.size}天 调休上班日=${makeupWorkdays.size}天"
+        Log.i(TAG, msg)
+        try {
+            val ctx = RadioApplication.instance
+            val dir = RadioApplication.getLogDir(ctx)
+            if (!dir.exists()) dir.mkdirs()
+            val f = File(dir, "workday_calendar.log")
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            FileWriter(f, true).use { it.append("[$ts] $msg\n") }
+            FileLogUtils.rotateIfTooLarge(f)
+        } catch (_: Exception) {
+        }
+    }
 
     private fun entries(year: Int, vararg items: String): Map<String, String> {
         val map = HashMap<String, String>(items.size)
@@ -355,7 +420,7 @@ object WorkdayCalendar {
             startupLogged = true
             val msg = "[WorkdayCalendar] 节假日表加载 数据版本=$DATA_VERSION 生成日期=$DATA_GENERATED_AT " +
                 "覆盖年份=${COVERED_YEARS.first()}-${COVERED_YEARS.last()} 放假日=${OFF_DAYS.size}天 " +
-                "调休上班日=${MAKEUP_WORKDAYS.size}天 来源=$DATA_SOURCE"
+                "调休上班日=${MAKEUP_WORKDAYS.size}天 来源=$DATA_SOURCE（远程更新=启动后后台尝试，见 holiday_remote.log）"
             Log.i(TAG, msg)
             if (context != null) fileLog(context, msg)
         }
@@ -373,15 +438,16 @@ object WorkdayCalendar {
             return false
         }
         val year = key.substring(0, 4).toIntOrNull()
-        if (year == null || !COVERED_YEARS.contains(year)) {
+        // v3.2.132: 覆盖年份取「内置 ∪ 远程」并集，远程来源补上的年份同样参与判定
+        if (year == null || !isCovered(year)) {
             logFallback(year ?: -1, key)
             return isWeekendByKey(key)
         }
-        OFF_DAYS[key]?.let {
+        (remoteOffDays[key] ?: OFF_DAYS[key])?.let {
             logFirstDecision(key, true, "法定/调休放假日($it)")
             return true
         }
-        MAKEUP_WORKDAYS[key]?.let {
+        (remoteMakeupWorkdays[key] ?: MAKEUP_WORKDAYS[key])?.let {
             logFirstDecision(key, false, "调休上班日($it)")
             return false
         }
@@ -397,7 +463,7 @@ object WorkdayCalendar {
     fun workRestBadge(dateStr: String): String? {
         val key = normalize(dateStr) ?: return null
         val year = key.substring(0, 4).toIntOrNull() ?: return null
-        if (!COVERED_YEARS.contains(year)) return null
+        if (!isCovered(year)) return null
         val weekend = isWeekendByKey(key)
         val nonWorkday = isNonWorkday(key)
         return when {
@@ -421,15 +487,15 @@ object WorkdayCalendar {
         return isNonWorkday(fmt.format(date))
     }
 
-    /** 表内是否有该年份数据。 */
-    fun hasYear(year: Int): Boolean = COVERED_YEARS.contains(year)
+    /** 表内是否有该年份数据（含远程覆盖层）。 */
+    fun hasYear(year: Int): Boolean = isCovered(year)
 
     /** 非工作日原因（用于日志/展示）；工作日返回 null。 */
     fun nonWorkdayReason(dateStr: String): String? {
         val key = normalize(dateStr) ?: return null
-        OFF_DAYS[key]?.let { return "法定/调休放假日($it)" }
-        if (MAKEUP_WORKDAYS.containsKey(key)) return null
-        if (key.substring(0, 4).toIntOrNull()?.let { COVERED_YEARS.contains(it) } != true) return null
+        (remoteOffDays[key] ?: OFF_DAYS[key])?.let { return "法定/调休放假日($it)" }
+        if (remoteMakeupWorkdays.containsKey(key) || MAKEUP_WORKDAYS.containsKey(key)) return null
+        if (key.substring(0, 4).toIntOrNull()?.let { isCovered(it) } != true) return null
         return if (isWeekendByKey(key)) "普通周末" else null
     }
 
@@ -437,7 +503,8 @@ object WorkdayCalendar {
      * v3.2.125: 历史日期开始参与判定后的首次全量重判汇总（一行，避免逐条刷日志）。
      */
     fun logReconcileSummary(context: Context?, scanned: Int, added: Int, removed: Int) {
-        val msg = "[WorkdayCalendar] 全量重判完成：重判 $scanned 条（覆盖年份 ${COVERED_YEARS.first()}-${COVERED_YEARS.last()}），" +
+        val years = coveredYears()
+        val msg = "[WorkdayCalendar] 全量重判完成：重判 $scanned 条（覆盖年份 ${years.first()}-${years.last()}，来源=$activeSource），" +
             "新增自动标记 $added 条，取消自动标记 $removed 条，手动标记/手动取消未动"
         Log.i(TAG, msg)
         if (context != null) fileLog(context, msg)
@@ -471,10 +538,11 @@ object WorkdayCalendar {
             fallbackYearsLogged.add(year)
         }
         if (shouldLog) {
+            val years = coveredYears()
             Log.w(
                 TAG,
-                "[WorkdayCalendar] 回退：$key 所属年份($year)不在内置节假日表" +
-                    "（覆盖 ${COVERED_YEARS.first()}-${COVERED_YEARS.last()}），仅按周几判定"
+                "[WorkdayCalendar] 回退：$key 所属年份($year)不在节假日表" +
+                    "（覆盖 ${years.first()}-${years.last()}，来源=$activeSource），仅按周几判定"
             )
         }
     }
