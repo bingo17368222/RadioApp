@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.128 安装</title>
+<title>RadioApp v3.2.129 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.128</div>
+  <div class="version">v3.2.129</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.129</h3>
+    <ul>
+      <li>小节目管理页新增「按内容折叠」开关（默认关闭，状态持久化），关闭时一行一条播出实例、与旧版完全一致</li>
+      <li>打开后按内容组 dedup_group 归并：同组多条播出实例合成一行，显示内容名称、组号、播出次数、最早与最晚播出日期、起止时间聚合</li>
+      <li>组行可点开展开，展开后逐条列出每次播出的节目名、播出日期、档位、起止毫秒、来源；实例仍可点开编辑、长按删除，删除后折叠行的次数与日期范围同步更新</li>
+      <li>内容组为空的记录不参与归并，各占一行保持原外观；搜索与来源筛选在实例层过滤后再归并，搜索命中组内任一实例即显示该组；「检查重复」在两种视图下均可用</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.128</h3>
     <ul>
@@ -263,7 +272,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.128.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.129.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

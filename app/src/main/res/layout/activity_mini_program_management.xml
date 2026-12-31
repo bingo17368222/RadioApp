@@ -36,6 +36,30 @@
             android:textSize="12sp" />
     </LinearLayout>
 
+    <!-- v3.2.129: 按内容折叠开关（默认关闭；关闭时一行一条播出实例，行为与旧版一致） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="按内容折叠"
+            android:textColor="?attr/appTextPrimary"
+            android:textSize="14sp" />
+
+        <Switch
+            android:id="@+id/switchMiniProgramCollapse"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="false" />
+    </LinearLayout>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
