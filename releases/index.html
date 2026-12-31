@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.127 安装</title>
+<title>RadioApp v3.2.128 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,19 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.127</div>
+  <div class="version">v3.2.128</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.128</h3>
+    <ul>
+      <li>新增「重复完整小节目自动检查清理」：完整小节目写入小节目库/写金指纹之后即时在后台查一次，小节目管理页另给「检查重复」手动入口，结果与清理数量直接给出</li>
+      <li>判「是不是同一个内容」只认指纹：跨全部完整小节目两两比 chromaprint raw 相似度（阈值 0.92），不限定同栏目、同节目、同播出日期——同一小节目本来就会在不同节目、不同时段反复播出</li>
+      <li>同一次播出内的真重复（同节目 + 区间重叠 ≥80% + 指纹相似 ≥0.92）：多余记录软删 deleted=1 保留一条，日志 event=dedup type=instance_dup 带保留id/被删id/区间/相似度/重叠比例/判定依据</li>
+      <li>跨节目/跨时段/跨日期的同内容播出实例：一条都不删，只写入同一个内容组 dedup_group（新增字段，模板学习样本来源），管理页列表显示组标识</li>
+      <li>指纹层按「完整小节目的指纹独一无二」处理：同一内容只保留一条金指纹，其余金指纹软删，相关小节目记录统一改指保留的 fingerprint_id，日志 event=dedup type=fingerprint_merge</li>
+      <li>新增时长比 0.85 前置（同内容重复标注只差毫秒级端点，超 15% 已是不同版本），按时长排序滑窗比对并设单次比对对数上限，全部在后台线程执行，不在启动时运行、不阻塞界面</li>
+      <li>片段列表新增「小节目」徽标；管理页删除或清理后返回播放页即时刷新徽标与入口状态</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.127</h3>
     <ul>
@@ -251,7 +263,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.127.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.128.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

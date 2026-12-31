@@ -5,14 +5,36 @@
     android:orientation="vertical"
     android:background="?attr/appBackground">
 
-    <TextView
-        android:id="@+id/tvMiniProgramStats"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:padding="12dp"
-        android:text="共 0 条"
-        android:textColor="?attr/appTextSecondary"
-        android:textSize="12sp" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp">
+
+        <TextView
+            android:id="@+id/tvMiniProgramStats"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:text="共 0 条"
+            android:textColor="?attr/appTextSecondary"
+            android:textSize="12sp" />
+
+        <!-- v3.2.128: 手动触发完整小节目重复检查与清理 -->
+        <Button
+            android:id="@+id/btnCheckDuplicates"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="检查重复"
+            android:textSize="12sp" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"

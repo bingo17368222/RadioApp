@@ -41,6 +41,18 @@
         android:textSize="12sp"
         android:padding="4dp" />
 
+    <!-- v3.2.128: 小节目徽标——该片段有小节目记录（开头/结尾/完整）时显示 -->
+    <TextView android:id="@+id/tv_mini_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical"
+        android:layout_marginStart="6dp"
+        android:padding="2dp"
+        android:text="小节目"
+        android:textColor="?attr/appTextSecondary"
+        android:textSize="10sp"
+        android:visibility="gone" />
+
     <ImageView android:id="@+id/iv_manual_mark"
         android:layout_width="16dp"
         android:layout_height="16dp"

@@ -2200,16 +2200,29 @@ class PlayerActivity : AppCompatActivity() {
                     updateSegmentsUI()
                 }
             }
-            // ⑥ 完整小节目 → 金指纹
+            // ⑥ 完整小节目 → 金指纹（v3.2.128: 写完即时做一次重复检查）
             if (anchor == "both") {
                 Thread {
                     val gold = com.radio.app.utils.MiniProgramGold.add(this, ep.id, ns, ne)
+                    val dedup = try {
+                        com.radio.app.utils.MiniProgramDedup.run(this, "save")
+                    } catch (e: Throwable) {
+                        null
+                    }
                     runOnUiThread {
                         com.radio.app.utils.MiniProgramLog.log(
                             this, "gold", ep.id, program.name, "$ns-$ne", "ui",
                             if (gold != null) "指纹id=${gold.first} 写入后指纹库条数=${gold.second} 金标准=1"
                             else "skipped=no_pcm 未写入金指纹"
                         )
+                        if (dedup != null && (dedup.instanceDuplicates > 0 || dedup.fingerprintsMerged > 0)) {
+                            Toast.makeText(
+                                this,
+                                "重复检查：软删同次重录 ${dedup.instanceDuplicates} 条，合并金指纹 ${dedup.fingerprintsMerged} 条",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            updateSegmentsUI()
+                        }
                     }
                 }.start()
             } else {
@@ -2252,9 +2265,22 @@ class PlayerActivity : AppCompatActivity() {
                 if (gold != null) "指纹id=${gold.first} 写入后指纹库条数=${gold.second} 金标准=1"
                 else "skipped=no_pcm 未写入金指纹"
             )
+            // v3.2.128: 完整小节目写入后即时做一次重复检查（全部记录两两比指纹，后台线程）
+            val dedup = try {
+                com.radio.app.utils.MiniProgramDedup.run(this, "save")
+            } catch (e: Throwable) {
+                null
+            }
             runOnUiThread {
                 updateSegmentsUI()
                 segmentAdapter?.notifyDataSetChanged()
+                if (dedup != null && (dedup.instanceDuplicates > 0 || dedup.fingerprintsMerged > 0)) {
+                    Toast.makeText(
+                        this,
+                        "重复检查：软删同次重录 ${dedup.instanceDuplicates} 条，合并金指纹 ${dedup.fingerprintsMerged} 条",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         } catch (e: Throwable) {
             com.radio.app.utils.MiniProgramLog.log(this, "extract", episodeId, p.name, "${p.startMs}", "ui", "提取失败: ${e.message}")
@@ -5753,6 +5779,31 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             binding.recyclerSegments.visibility = View.VISIBLE
         }
+        refreshSegmentMiniBadges()
+    }
+
+    /**
+     * v3.2.128: 片段列表小节目徽标 —— 从 mini_programs 取当前节目的起止，后台查询后回主线程刷新。
+     * 管理页删除/清理后返回播放页（onResume）也会走这里，保证徽标立即跟着变。
+     */
+    private fun refreshSegmentMiniBadges() {
+        val adapter = segmentAdapter ?: return
+        val epId = currentEpisode?.id
+        if (epId.isNullOrBlank()) {
+            adapter.setMiniProgramRanges(emptyList())
+            return
+        }
+        Thread {
+            val ranges = try {
+                RadioDatabaseHelper.getInstance(this).getMiniPrograms(epId)
+                    .map { it.startMs to (it.endMs ?: it.startMs) }
+            } catch (e: Throwable) {
+                emptyList<Pair<Long, Long>>()
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) adapter.setMiniProgramRanges(ranges)
+            }
+        }.start()
     }
 
     override fun onBackPressed() {
@@ -5789,6 +5840,8 @@ class PlayerActivity : AppCompatActivity() {
         try { playbackService?.notifyActivityResumed() } catch (_: Exception) {}
         // v3.2.86: 开启主线程帧监控（仅界面可见时记录，避免后台误报）
         try { playbackService?.setUiVisible(true) } catch (_: Exception) {}
+        // v3.2.128: 从小节目管理页返回时刷新片段列表的小节目徽标
+        refreshSegmentMiniBadges()
         // [跨进程] 注册字幕广播接收器（服务运行在 ":subtitle" 进程，结果通过广播回传）
         if (!subtitleReceiverRegistered) {
             val filter = IntentFilter().apply {

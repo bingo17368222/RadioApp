@@ -44,7 +44,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
 
     companion object {
         private const val DATABASE_NAME = "radio_app.db"
-        private const val DATABASE_VERSION = 24
+        private const val DATABASE_VERSION = 25
         private const val TABLE_PLAY_PROGRESS = "play_progress"
         private const val TABLE_TRANSCRIPTS = "transcripts"
         private const val TABLE_DISLIKED_EPISODES = "disliked_episodes"
@@ -89,6 +89,8 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // name 小节目名称；source manual/auto；fingerprint_id 关联指纹；feat_json 标注时声学特征；
         // episode_date 播出日期（模板学习按日期计数用）；slot 档位 HH:00；template_state 预留学习状态
         // （0 未标注 1 可作模板 2 已用于学习）；deleted 软删除；created_at/updated_at 毫秒时间戳。
+        // v3.2.128: dedup_group 内容组标识（同一段内容的不同播出实例共用一个组，模板学习样本来源）；
+        //           dup_of_id 同一次播出内被判重复软删时指向保留条 id（0=未判重/保留条）。
         private const val TABLE_MINI_PROGRAMS = "mini_programs"
         private const val CREATE_TABLE_MINI_PROGRAMS =
             "CREATE TABLE IF NOT EXISTS $TABLE_MINI_PROGRAMS (" +
@@ -108,6 +110,8 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 "slot TEXT DEFAULT '', " +
                 "template_state INTEGER DEFAULT 0, " +
                 "deleted INTEGER DEFAULT 0, " +
+                "dedup_group TEXT DEFAULT '', " +
+                "dup_of_id INTEGER DEFAULT 0, " +
                 "created_at INTEGER NOT NULL, " +
                 "updated_at INTEGER NOT NULL)"
 
@@ -228,7 +232,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // 原建表不含这两列，只靠 onUpgrade 的 ALTER 添加——全新安装(onCreate 不经过 onUpgrade)
         // 会得到缺列的表，所有指纹查询抛 SQLiteException、正式库读空、匹配全部失效。
         // v3.2.34: 增加 match_count/saved_time_ms 列（自动指纹匹配统计）
-        db.execSQL("CREATE TABLE $TABLE_AUDIO_FINGERPRINTS (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, fingerprint TEXT NOT NULL, duration_ms INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, note TEXT DEFAULT '', is_gold_standard INTEGER DEFAULT 1, last_matched_at INTEGER DEFAULT 0, match_count INTEGER DEFAULT 0, saved_time_ms INTEGER DEFAULT 0)")
+        db.execSQL("CREATE TABLE $TABLE_AUDIO_FINGERPRINTS (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, fingerprint TEXT NOT NULL, duration_ms INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, note TEXT DEFAULT '', is_gold_standard INTEGER DEFAULT 1, last_matched_at INTEGER DEFAULT 0, match_count INTEGER DEFAULT 0, saved_time_ms INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0)")
         db.execSQL("CREATE INDEX idx_audio_fingerprints_episode ON $TABLE_AUDIO_FINGERPRINTS(episode_id)")
 
         // v3.1.7: 指纹分组管理表（增加note列）
@@ -374,6 +378,16 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             db.execSQL(CREATE_TABLE_MINI_PROGRAMS)
             try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_mini_programs_episode ON $TABLE_MINI_PROGRAMS(episode_id)") } catch (_: Exception) {}
             try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_mini_programs_date ON $TABLE_MINI_PROGRAMS(episode_date)") } catch (_: Exception) {}
+        }
+        // v3.2.128: 小节目去重与金指纹合并所需的最小字段。
+        // mini_programs.dedup_group：同一段内容的不同播出实例归到同一个内容组（模板学习按组取样本）；
+        // mini_programs.dup_of_id：同一次播出内被判重复而软删时，指向同组保留条 id（0=未判重/保留条）；
+        // audio_fingerprints.deleted：金指纹合并后冗余指纹软删标记（默认 0，老库数据语义不变）。
+        // 极老库 <24 分支刚用最新 DDL 建表（已含这些列），这里 ALTER 会失败，忽略即可。
+        if (oldVersion < 25) {
+            try { db.execSQL("ALTER TABLE $TABLE_MINI_PROGRAMS ADD COLUMN dedup_group TEXT DEFAULT ''") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_MINI_PROGRAMS ADD COLUMN dup_of_id INTEGER DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_AUDIO_FINGERPRINTS ADD COLUMN deleted INTEGER DEFAULT 0") } catch (_: Exception) {}
         }
     }
 
@@ -1567,7 +1581,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             val cursor = db.query(
                 TABLE_AUDIO_FINGERPRINTS,
                 arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
-                "episode_id = ?",
+                "episode_id = ? AND deleted = 0",
                 arrayOf(episodeId),
                 null, null,
                 "created_at DESC"
@@ -1587,7 +1601,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             val cursor = db.query(
                 TABLE_AUDIO_FINGERPRINTS,
                 arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
-                null, null, null, null,
+                "deleted = 0", null, null, null,
                 "created_at DESC"
             )
             while (cursor.moveToNext()) {
@@ -1607,7 +1621,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             val cursor = db.query(
                 TABLE_AUDIO_FINGERPRINTS,
                 arrayOf("id", "episode_id", "start_ms", "end_ms", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
-                null, null, null, null,
+                "deleted = 0", null, null, null,
                 "created_at DESC"
             )
             while (cursor.moveToNext()) {
@@ -1643,7 +1657,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         var count = 0
         try {
             val db = readableDatabase
-            val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS", null)
+            val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS WHERE deleted = 0", null)
             if (cursor.moveToFirst()) count = cursor.getInt(0)
             cursor.close()
         } catch (_: Exception) {}
@@ -1879,7 +1893,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             val cursor = db.query(
                 TABLE_AUDIO_FINGERPRINTS,
                 arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
-                "is_gold_standard = 1",
+                "is_gold_standard = 1 AND deleted = 0",
                 null, null, null,
                 "created_at DESC"
             )
@@ -1902,7 +1916,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             val cursor = db.query(
                 TABLE_AUDIO_FINGERPRINTS,
                 arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
-                "is_gold_standard = 0",
+                "is_gold_standard = 0 AND deleted = 0",
                 null, null, null,
                 "created_at DESC"
             )
@@ -1921,7 +1935,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         var count = 0
         try {
             val db = readableDatabase
-            val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS WHERE is_gold_standard = 0", null)
+            val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS WHERE is_gold_standard = 0 AND deleted = 0", null)
             if (cursor.moveToFirst()) count = cursor.getInt(0)
             cursor.close()
         } catch (_: Exception) {}
@@ -2297,7 +2311,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
     fun countAudioFingerprints(): Int {
         val db = readableDatabase
         return try {
-            db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS", null).use {
+            db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS WHERE deleted = 0", null).use {
                 if (it.moveToFirst()) it.getInt(0) else 0
             }
         } catch (e: Exception) { 0 }
@@ -2322,6 +2336,8 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
             put("slot", p.slot)
             put("template_state", p.templateState)
             put("deleted", 0)
+            put("dedup_group", p.dedupGroup)
+            put("dup_of_id", p.dupOfId)
             put("created_at", if (p.createdAt > 0) p.createdAt else now)
             put("updated_at", now)
         }
@@ -2395,12 +2411,113 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         return n
     }
 
+    // ===== v3.2.128: 完整小节目去重（内容组 / 实例重复 / 金指纹合并） =====
+
+    /** 查重对象：只取"完整小节目"（首尾都记、区间有效、未删） */
+    fun getCompleteMiniPrograms(): List<MiniProgram> =
+        queryMiniPrograms(
+            "deleted = 0 AND anchor = 'both' AND end_ms IS NOT NULL AND end_ms > start_ms",
+            emptyArray(), "id ASC"
+        )
+
+    /** 组标识 + 保留条指针回写（同一次播出被判重复的记录也在 deleted=1 后保留这两个字段，便于恢复） */
+    fun setMiniProgramDedup(id: Long, group: String, dupOfId: Long): Boolean {
+        if (id <= 0) return false
+        val cv = ContentValues().apply {
+            put("dedup_group", group)
+            put("dup_of_id", dupOfId)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try {
+            writableDatabase.update(TABLE_MINI_PROGRAMS, cv, "id=?", arrayOf(id.toString())) > 0
+        } catch (e: Exception) { false }
+    }
+
+    /** 同一次播出内的重复：软删 + 记组标识 + 指向保留条（不物理删） */
+    fun softDeleteMiniProgramAsDuplicate(id: Long, group: String, keepId: Long): Boolean {
+        if (id <= 0) return false
+        val cv = ContentValues().apply {
+            put("deleted", 1)
+            put("dedup_group", group)
+            put("dup_of_id", keepId)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try {
+            writableDatabase.update(TABLE_MINI_PROGRAMS, cv, "id=?", arrayOf(id.toString())) > 0
+        } catch (e: Exception) { false }
+    }
+
+    /** 让同内容的播出实例共用同一条金指纹 */
+    fun setMiniProgramFingerprintId(id: Long, fingerprintId: Long): Boolean {
+        if (id <= 0 || fingerprintId <= 0) return false
+        val cv = ContentValues().apply {
+            put("fingerprint_id", fingerprintId)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try {
+            writableDatabase.update(TABLE_MINI_PROGRAMS, cv, "id=?", arrayOf(id.toString())) > 0
+        } catch (e: Exception) { false }
+    }
+
+    /** 把指向 fromFp 的小节目全部改指 toFp；返回受影响条数 */
+    fun repointMiniProgramFingerprint(fromFp: Long, toFp: Long): Int {
+        if (fromFp <= 0 || toFp <= 0 || fromFp == toFp) return 0
+        val cv = ContentValues().apply {
+            put("fingerprint_id", toFp)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try {
+            writableDatabase.update(TABLE_MINI_PROGRAMS, cv, "fingerprint_id=?", arrayOf(fromFp.toString()))
+        } catch (e: Exception) { 0 }
+    }
+
+    /** 金指纹合并后冗余指纹软删（deleted=1，保留原始数据可恢复） */
+    fun softDeleteAudioFingerprint(id: Long): Boolean {
+        if (id <= 0) return false
+        val cv = ContentValues().apply {
+            put("deleted", 1)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try {
+            writableDatabase.update(TABLE_AUDIO_FINGERPRINTS, cv, "id=?", arrayOf(id.toString())) > 0
+        } catch (e: Exception) { false }
+    }
+
+    /** 按 id 取未删指纹（查重取比对素材用） */
+    fun getAudioFingerprintById(id: Long): AudioFingerprint? {
+        if (id <= 0) return null
+        return try {
+            readableDatabase.query(
+                TABLE_AUDIO_FINGERPRINTS,
+                arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
+                "id = ? AND deleted = 0", arrayOf(id.toString()), null, null, null, "1"
+            ).use { if (it.moveToFirst()) cursorToAudioFingerprint(it) else null }
+        } catch (e: Exception) { null }
+    }
+
+    /** 按 episode + 起止（容差 toleranceMs）反查未删指纹；结束差之和最小者优先 */
+    fun findAudioFingerprintByRange(episodeId: String, startMs: Long, endMs: Long, toleranceMs: Long = 200L): AudioFingerprint? {
+        if (episodeId.isBlank() || endMs <= startMs) return null
+        return try {
+            readableDatabase.query(
+                TABLE_AUDIO_FINGERPRINTS,
+                arrayOf("id", "episode_id", "start_ms", "end_ms", "fingerprint", "duration_ms", "created_at", "updated_at", "note", "is_gold_standard", "last_matched_at", "match_count", "saved_time_ms"),
+                "episode_id = ? AND deleted = 0 AND ABS(start_ms - ?) <= ? AND ABS(end_ms - ?) <= ?",
+                arrayOf(episodeId, startMs.toString(), toleranceMs.toString(), endMs.toString(), toleranceMs.toString()),
+                null, null,
+                "ABS(start_ms - $startMs) + ABS(end_ms - $endMs) ASC, id ASC", "1"
+            ).use { if (it.moveToFirst()) cursorToAudioFingerprint(it) else null }
+        } catch (e: Exception) { null }
+    }
+
     private fun queryMiniPrograms(where: String, args: Array<String>, order: String?): List<MiniProgram> {
         val db = readableDatabase
         val out = mutableListOf<MiniProgram>()
         val sql = "SELECT * FROM $TABLE_MINI_PROGRAMS WHERE $where" + (order?.let { " ORDER BY $it" } ?: "")
         try {
             db.rawQuery(sql, args).use { c ->
+                val dgIdx = c.getColumnIndex("dedup_group")
+                val dupIdx = c.getColumnIndex("dup_of_id")
                 while (c.moveToNext()) {
                     out += MiniProgram(
                         id = c.getLong(c.getColumnIndexOrThrow("id")),
@@ -2418,6 +2535,8 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                         episodeDate = c.getString(c.getColumnIndexOrThrow("episode_date")),
                         slot = c.getString(c.getColumnIndexOrThrow("slot")) ?: "",
                         templateState = c.getInt(c.getColumnIndexOrThrow("template_state")),
+                        dedupGroup = if (dgIdx >= 0) c.getString(dgIdx) ?: "" else "",
+                        dupOfId = if (dupIdx >= 0) c.getLong(dupIdx) else 0,
                         createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
                         updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at"))
                     )
@@ -2538,7 +2657,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         return try {
             val db = readableDatabase
             db.query(
-                TABLE_AUDIO_FINGERPRINTS, arrayOf("id"), "fingerprint = ?", arrayOf(key),
+                TABLE_AUDIO_FINGERPRINTS, arrayOf("id"), "fingerprint = ? AND deleted = 0", arrayOf(key),
                 null, null, "id DESC", "1"
             ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
         } catch (_: Exception) {
@@ -2626,6 +2745,7 @@ data class SegmentAnnotation(
 
 // v3.2.126: 小节目正式数据（替代 segment_annotations 写入路径；旧表只读兼容）。
 // templateState/slot/episodeDate/programKey 为将来的模板学习预留：按栏目+档位聚合，按播出日期计数。
+// v3.2.128: dedupGroup 内容组标识（同一段内容的不同播出实例共用）；dupOfId 重复软删时指向保留条。
 data class MiniProgram(
     val id: Long = 0,
     val episodeId: String = "",
@@ -2642,6 +2762,8 @@ data class MiniProgram(
     val episodeDate: String? = null,
     val slot: String = "",
     val templateState: Int = 0,
+    val dedupGroup: String = "",
+    val dupOfId: Long = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )

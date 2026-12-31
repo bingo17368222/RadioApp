@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.Spinner
@@ -19,6 +20,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.radio.app.R
 import com.radio.app.database.MiniProgram
 import com.radio.app.database.RadioDatabaseHelper
+import com.radio.app.utils.MiniProgramDedup
 import com.radio.app.utils.MiniProgramEditor
 import com.radio.app.utils.MiniProgramFormat
 
@@ -34,6 +36,7 @@ class MiniProgramManagementActivity : AppCompatActivity() {
     private lateinit var tvEmpty: TextView
     private lateinit var etSearch: EditText
     private lateinit var spSource: Spinner
+    private lateinit var btnCheckDuplicates: Button
 
     private var items: List<MiniProgram> = emptyList()
     private var selectedSource = "all"
@@ -53,7 +56,8 @@ class MiniProgramManagementActivity : AppCompatActivity() {
             title.text = p.name.ifBlank { MiniProgramFormat.autoName(p.programKey.ifBlank { p.episodeId }, p.anchor, p.startMs, p.endMs) }
             val srcCn = if (p.source == "auto") "自动" else "手动"
             val date = p.episodeDate ?: "日期未知"
-            meta.text = "${p.episodeId} · ${MiniProgramFormat.anchorCn(p.anchor)} · $srcCn · $date"
+            val group = if (p.dedupGroup.isNotBlank()) " · 组 ${p.dedupGroup}" else ""
+            meta.text = "${p.episodeId} · ${MiniProgramFormat.anchorCn(p.anchor)} · $srcCn · $date$group"
             range.text = when (p.anchor) {
                 "start" -> "开始 ${MiniProgramFormat.formatMs(p.startMs)}"
                 "end" -> "结束 ${MiniProgramFormat.formatMs(p.endMs ?: p.startMs)}"
@@ -74,6 +78,7 @@ class MiniProgramManagementActivity : AppCompatActivity() {
         tvEmpty = findViewById(R.id.tvMiniProgramEmpty)
         etSearch = findViewById(R.id.etMiniProgramSearch)
         spSource = findViewById(R.id.spMiniProgramSource)
+        btnCheckDuplicates = findViewById(R.id.btnCheckDuplicates)
 
         listView.adapter = adapter
         spSource.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, sourceLabels).also {
@@ -102,6 +107,13 @@ class MiniProgramManagementActivity : AppCompatActivity() {
                         "id=${p.id} 已更新 原名称=${p.name}"
                     )
                     reload()
+                    // v3.2.128: 完整小节目改完起止等于重新写入小节目库，后台再过一次重复检查
+                    if (saved.anchor == "both" && saved.endMs != null && saved.endMs > saved.startMs) {
+                        Thread {
+                            try { MiniProgramDedup.run(this, "ui-edit") } catch (_: Throwable) {}
+                            runOnUiThread { if (!isFinishing && !isDestroyed) reload() }
+                        }.start()
+                    }
                 }
             }
         }
@@ -110,6 +122,43 @@ class MiniProgramManagementActivity : AppCompatActivity() {
             confirmDelete(p)
             true
         }
+
+        // v3.2.128: 手动触发"重复完整小节目"检查（跨全部完整小节目比指纹，结果与清理数量直接给出）
+        btnCheckDuplicates.setOnClickListener { runDedupCheck() }
+    }
+
+    private fun runDedupCheck() {
+        btnCheckDuplicates.isEnabled = false
+        tvStats.text = "正在检查重复…（后台比对指纹，不影响使用）"
+        Thread {
+            val stats = try {
+                MiniProgramDedup.run(this, "ui")
+            } catch (e: Throwable) {
+                android.util.Log.w("MiniProgramManagement", "dedup failed: ${e.message}")
+                null
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnCheckDuplicates.isEnabled = true
+                if (stats == null) {
+                    Toast.makeText(this, "重复检查失败，详见 miniprogram.log", Toast.LENGTH_LONG).show()
+                } else if (stats.instanceDuplicates == 0 && stats.fingerprintsMerged == 0) {
+                    Toast.makeText(this, "未发现重复：${stats.withFingerprint} 条可比对、${stats.comparedPairs} 对均已确认", Toast.LENGTH_LONG).show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("重复检查完成")
+                        .setMessage(
+                            "同次播出重复软删：${stats.instanceDuplicates} 条\n" +
+                                "合并金指纹：${stats.fingerprintsMerged} 条（改关联小节目 ${stats.repointedRecords} 条）\n" +
+                                "内容组：${stats.groups} 个（跨节目/跨日期播出实例 ${stats.broadcastInstances} 条，保留不删）\n" +
+                                "比对 ${stats.comparedPairs} 对，用时 ${stats.elapsedMs}ms"
+                        )
+                        .setPositiveButton("知道了", null)
+                        .show()
+                }
+                reload()
+            }
+        }.start()
     }
 
     override fun onResume() {

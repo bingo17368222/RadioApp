@@ -20,6 +20,8 @@ class VoiceSegmentAdapter : RecyclerView.Adapter<VoiceSegmentAdapter.ViewHolder>
     private var listener: OnSegmentClickListener? = null
     private var itemLongClickListener: OnItemLongClickListener? = null
     private var currentSegmentIndex = -1
+    // v3.2.128: 当前节目已有小节目的起止区间，用于片段行"小节目"徽标
+    private var miniRanges: List<Pair<Long, Long>> = emptyList()
 
     interface OnSegmentClickListener {
         fun onSegmentClick(position: Int, segment: VoiceSegment)
@@ -36,6 +38,12 @@ class VoiceSegmentAdapter : RecyclerView.Adapter<VoiceSegmentAdapter.ViewHolder>
 
     fun setSegments(segments: List<VoiceSegment>?) {
         this.segments = segments ?: emptyList()
+        notifyDataSetChanged()
+    }
+
+    /** v3.2.128: 小节目起止区间（与片段区间有任何重叠即显示"小节目"徽标） */
+    fun setMiniProgramRanges(ranges: List<Pair<Long, Long>>) {
+        miniRanges = ranges
         notifyDataSetChanged()
     }
 
@@ -80,6 +88,13 @@ class VoiceSegmentAdapter : RecyclerView.Adapter<VoiceSegmentAdapter.ViewHolder>
         holder.tvHitKey.visibility = View.GONE
         holder.tvHitKey.setOnClickListener(null)
         holder.tvHitKey.setOnLongClickListener(null)
+
+        // v3.2.128: 片段落在任一小节目区间（含单点标注）内/有重叠 → 显示"小节目"徽标
+        val hasMini = miniRanges.any { (s, e) ->
+            val ee = if (e > s) e else s
+            maxOf(segment.start, s) < minOf(segment.end, ee) || (s in segment.start..segment.end)
+        }
+        holder.tvMiniBadge.visibility = if (hasMini) View.VISIBLE else View.GONE
 
         val ctx = holder.itemView.context
         val typedValue = android.util.TypedValue()
@@ -138,5 +153,7 @@ class VoiceSegmentAdapter : RecyclerView.Adapter<VoiceSegmentAdapter.ViewHolder>
         val tvType: TextView = view.findViewById(R.id.tv_type)
         val ivManualMark: ImageView = view.findViewById(R.id.iv_manual_mark)
         val tvHitKey: TextView = view.findViewById(R.id.tv_hit_key)
+        // v3.2.128: 小节目徽标
+        val tvMiniBadge: TextView = view.findViewById(R.id.tv_mini_badge)
     }
 }
