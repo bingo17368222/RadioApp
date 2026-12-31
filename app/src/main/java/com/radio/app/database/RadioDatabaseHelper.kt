@@ -2255,6 +2255,54 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
     /** 读取某节目的全部有效标注（deleted=0，按时间点升序） */
     // ===== v3.2.126 小节目 mini_programs =====
 
+    /**
+     * v3.2.127: 按用户手动时间切分一个已有 AI 分段。
+     * 只改动被切的那一段（episode_id + 原 segment_start），其余段不动；
+     * 新段继承原段的 has_voice/label/hit_key/hit_sim/fallback_split/is_simulated。
+     */
+    fun replaceAiSegment(
+        episodeId: String,
+        oldSegmentStart: Long,
+        newSegments: List<com.radio.app.models.VoiceSegment>
+    ): Boolean {
+        val db = writableDatabase
+        return try {
+            db.beginTransaction()
+            db.delete(TABLE_VOICE_SEGMENTS_AI, "episode_id=? AND segment_start=?",
+                arrayOf(episodeId, oldSegmentStart.toString()))
+            for (s in newSegments) {
+                val cv = ContentValues().apply {
+                    put("episode_id", episodeId)
+                    put("segment_start", s.start)
+                    put("segment_end", s.end)
+                    put("has_voice", if (s.hasVoice) 1 else 0)
+                    put("label", s.label ?: "")
+                    put("is_simulated", if (s.isSimulated) 1 else 0)
+                    put("hit_key", s.hitKey ?: "")
+                    put("hit_sim", s.hitSim)
+                    put("fallback_split", if (s.isFallbackSplit) 1 else 0)
+                }
+                db.insertWithOnConflict(TABLE_VOICE_SEGMENTS_AI, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("RadioDatabaseHelper", "replaceAiSegment failed: ${e.message}")
+            false
+        } finally {
+            try { db.endTransaction() } catch (_: Exception) {}
+        }
+    }
+
+    fun countAudioFingerprints(): Int {
+        val db = readableDatabase
+        return try {
+            db.rawQuery("SELECT COUNT(*) FROM $TABLE_AUDIO_FINGERPRINTS", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+        } catch (e: Exception) { 0 }
+    }
+
     fun insertMiniProgram(p: MiniProgram): Long {
         val db = writableDatabase
         val now = System.currentTimeMillis()

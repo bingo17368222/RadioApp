@@ -11632,6 +11632,39 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             RadioDatabaseHelper.getInstance(this).saveManualSegmentMark(episodeId, seg.start, seg.end, isDry)
         }
     }
+    /**
+     * v3.2.127: 用户手动起止与当前分段不一致时，按手动时间切分该分段。
+     * 结果 1~3 段：左残段 [old.start,newStart)、小节目本体 [newStart,newEnd]、右残段 (newEnd,old.end]，
+     * 残段继承原段全部属性；只改被切这一段，写回 voice_segments_ai，返回实际切出的段区间。
+     */
+    fun applyUserMiniProgramCut(segStart: Long, segEnd: Long, newStart: Long, newEnd: Long): List<LongArray> {
+        val ep = currentEpisode ?: return emptyList()
+        val segs = ep.voiceSegments.toMutableList()
+        val idx = segs.indexOfFirst { it.start == segStart && it.end == segEnd }
+        if (idx < 0) return emptyList()
+        val old = segs[idx]
+        val s = newStart.coerceIn(old.start, old.end)
+        val e = newEnd.coerceIn(old.start, old.end)
+        if (e <= s) return emptyList()
+        val cut = mutableListOf<com.radio.app.models.VoiceSegment>()
+        val out = mutableListOf<LongArray>()
+        segs.removeAt(idx)
+        var pos = idx
+        if (s > old.start) {
+            val left = old.copy(start = old.start, end = s, isManuallyMarked = false)
+            cut += left; segs.add(pos++, left); out += longArrayOf(old.start, s)
+        }
+        val body = old.copy(start = s, end = e)
+        cut += body; segs.add(pos++, body); out += longArrayOf(s, e)
+        if (e < old.end) {
+            val right = old.copy(start = e, end = old.end, isManuallyMarked = false)
+            cut += right; segs.add(pos, right); out += longArrayOf(e, old.end)
+        }
+        ep.voiceSegments = segs
+        RadioDatabaseHelper.getInstance(this).replaceAiSegment(ep.id, old.start, cut)
+        return out
+    }
+
     fun setSkipThisTime(index: Int, skip: Boolean) {
         val segments = currentEpisode?.voiceSegments ?: return
         if (index < 0 || index >= segments.size) return

@@ -94,7 +94,16 @@ class MiniProgramManagementActivity : AppCompatActivity() {
 
         listView.setOnItemClickListener { _, _, position, _ ->
             val p = items.getOrNull(position) ?: return@setOnItemClickListener
-            MiniProgramEditor.show(this, p) { ok, _ -> if (ok) reload() }
+            MiniProgramEditor.show(this, p) { ok, saved ->
+                if (ok) {
+                    com.radio.app.utils.MiniProgramLog.log(
+                        this, "rename", saved.episodeId, saved.name,
+                        "start=${saved.startMs} end=${saved.endMs}", "ui",
+                        "id=${p.id} 已更新 原名称=${p.name}"
+                    )
+                    reload()
+                }
+            }
         }
         listView.setOnItemLongClickListener { _, _, position, _ ->
             val p = items.getOrNull(position) ?: return@setOnItemLongClickListener true
@@ -120,6 +129,11 @@ class MiniProgramManagementActivity : AppCompatActivity() {
             .setPositiveButton("删除") { _, _ ->
                 Thread {
                     val ok = RadioDatabaseHelper.getInstance(this).softDeleteMiniProgram(p.id)
+                    com.radio.app.utils.MiniProgramLog.log(
+                        this, "delete", p.episodeId, p.name,
+                        "start=${p.startMs} end=${p.endMs}", "ui",
+                        if (ok) "id=${p.id} 软删除成功" else "id=${p.id} 删除失败"
+                    )
                     runOnUiThread {
                         Toast.makeText(this, if (ok) "已删除" else "删除失败", Toast.LENGTH_SHORT).show()
                         if (ok) reload()

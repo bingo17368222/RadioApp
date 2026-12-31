@@ -20,7 +20,7 @@ import com.radio.app.database.RadioDatabaseHelper
  */
 object MiniProgramEditor {
 
-    fun show(activity: Activity, draft: MiniProgram, onSaved: (Boolean, String) -> Unit) {
+    fun show(activity: Activity, draft: MiniProgram, onSaved: (Boolean, MiniProgram) -> Unit) {
         val density = activity.resources.displayMetrics.density
         fun px(v: Int) = (v * density).toInt()
         val gray = 0xFF888888.toInt()
@@ -119,15 +119,16 @@ object MiniProgramEditor {
                     val db = RadioDatabaseHelper.getInstance(activity)
                     val ok = if (program.id > 0) db.updateMiniProgram(program)
                     else db.insertMiniProgram(program) > 0
+                    val saved = if (ok && program.id <= 0) program.copy(id = 0) else program
                     activity.runOnUiThread {
                         if (ok) {
                             Toast.makeText(activity, "已保存：$name", Toast.LENGTH_SHORT).show()
                             dialog.dismiss()
-                            onSaved(true, name)
+                            onSaved(true, saved)
                         } else {
                             dialog.getButton(DialogInterface.BUTTON_POSITIVE).isEnabled = true
                             Toast.makeText(activity, "保存失败", Toast.LENGTH_SHORT).show()
-                            onSaved(false, name)
+                            onSaved(false, saved)
                         }
                     }
                 }.start()

@@ -2163,15 +2163,101 @@ class PlayerActivity : AppCompatActivity() {
             episodeDate = episodeDate,
             slot = slot
         )
-        com.radio.app.utils.MiniProgramEditor.show(this, draft) { ok, name ->
-            if (ok) {
-                segmentAdapter?.notifyDataSetChanged()
-                ProgramBoundaryDetector.log(
-                    this,
-                    "小节目写入: episode=${ep.id} anchor=$anchor 起点=${start}ms 终点=${if (anchor == "start") "无" else "${end}ms"} " +
-                        "名称=$name programKey=$programKey episodeDate=${episodeDate ?: "未知"} for episode=${ep.id}"
-                )
+        com.radio.app.utils.MiniProgramLog.log(
+            this, "open", ep.id, draft.name,
+            "start=${start}ms end=${end}ms anchor=$anchor", "ui", "打开小节目界面"
+        )
+        com.radio.app.utils.MiniProgramEditor.show(this, draft) { ok, program ->
+            if (!ok) return@show
+            segmentAdapter?.notifyDataSetChanged()
+            val ns = program.startMs
+            val ne = program.endMs ?: program.startMs
+            com.radio.app.utils.MiniProgramLog.log(
+                this, "save", ep.id, program.name,
+                "start=$ns end=${program.endMs} anchor=$anchor", "ui",
+                "写入小节目库 programKey=$programKey"
+            )
+            // ③ 用户起止与分段不一致 → 按手动时间切分
+            val needCut = anchor != "start" && (ns != start || ne != end)
+            if (needCut) {
+                val cuts = playbackService?.applyUserMiniProgramCut(start, end, ns, ne) ?: emptyList()
+                if (cuts.isNotEmpty()) {
+                    val ranges = cuts.joinToString(" / ") { "${it[0]}-${it[1]}" }
+                    com.radio.app.utils.MiniProgramLog.log(
+                        this, "split", ep.id, program.name,
+                        "old=${start}-${end} user=$ns-$ne", "ui",
+                        "原段=${start}-${end} 用户=$ns-$ne 切 ${cuts.size} 段: $ranges"
+                    )
+                    com.radio.app.utils.ProgramBoundaryDetector.log(
+                        this,
+                        "手工切分(小节目): episode=${ep.id} 原段=${start}-${end}ms 用户起止=$ns-$ne 新段数=${cuts.size} 区间=$ranges"
+                    )
+                    if (anchor == "both") {
+                        com.radio.app.utils.MiniProgramLog.log(
+                            this, "extract", ep.id, program.name, "$ns-$ne", "ui", "已提取为独立分段"
+                        )
+                    }
+                    updateSegmentsUI()
+                }
             }
+            // ⑥ 完整小节目 → 金指纹
+            if (anchor == "both") {
+                Thread {
+                    val gold = com.radio.app.utils.MiniProgramGold.add(this, ep.id, ns, ne)
+                    runOnUiThread {
+                        com.radio.app.utils.MiniProgramLog.log(
+                            this, "gold", ep.id, program.name, "$ns-$ne", "ui",
+                            if (gold != null) "指纹id=${gold.first} 写入后指纹库条数=${gold.second} 金标准=1"
+                            else "skipped=no_pcm 未写入金指纹"
+                        )
+                    }
+                }.start()
+            } else {
+                Thread { tryPairEndpointsAndExtract(ep.id, program) }.start()
+            }
+        }
+    }
+
+    /**
+     * v3.2.127: 开头与结尾分别标完后自动配对，提取为独立分段（边界与用户毫秒一致）并写金指纹。
+     */
+    private fun tryPairEndpointsAndExtract(episodeId: String, p: com.radio.app.database.MiniProgram) {
+        try {
+            val db = RadioDatabaseHelper.getInstance(this)
+            val all = db.getMiniPrograms(episodeId)
+            val other = if (p.anchor == "start") {
+                all.firstOrNull { it.anchor == "end" && it.id != p.id && (it.endMs ?: 0) > p.startMs }
+            } else {
+                all.firstOrNull { it.anchor == "start" && it.id != p.id && it.startMs < (p.endMs ?: 0) }
+            } ?: return
+            val sRec = if (p.anchor == "start") p else other
+            val eRec = if (p.anchor == "end") p else other
+            val ns = sRec.startMs
+            val ne = eRec.endMs ?: return
+            if (ne <= ns) return
+            val segs = currentEpisode?.voiceSegments ?: return
+            val host = segs.firstOrNull { ns >= it.start && ns < it.end } ?: return
+            val cuts = playbackService?.applyUserMiniProgramCut(host.start, host.end, ns, ne) ?: return
+            if (cuts.isEmpty()) return
+            com.radio.app.utils.MiniProgramLog.log(
+                this, "extract", episodeId, sRec.name, "$ns-$ne", "ui",
+                "两端已标齐 独立分段 切 ${cuts.size} 段: ${cuts.joinToString(" / ") { "${it[0]}-${it[1]}" }}"
+            )
+            com.radio.app.utils.ProgramBoundaryDetector.log(
+                this, "手工切分(小节目-两端配对): episode=$episodeId 原段=${host.start}-${host.end}ms 独立段=$ns-$ne 新段数=${cuts.size}"
+            )
+            val gold = com.radio.app.utils.MiniProgramGold.add(this, episodeId, ns, ne)
+            com.radio.app.utils.MiniProgramLog.log(
+                this, "gold", episodeId, sRec.name, "$ns-$ne", "ui",
+                if (gold != null) "指纹id=${gold.first} 写入后指纹库条数=${gold.second} 金标准=1"
+                else "skipped=no_pcm 未写入金指纹"
+            )
+            runOnUiThread {
+                updateSegmentsUI()
+                segmentAdapter?.notifyDataSetChanged()
+            }
+        } catch (e: Throwable) {
+            com.radio.app.utils.MiniProgramLog.log(this, "extract", episodeId, p.name, "${p.startMs}", "ui", "提取失败: ${e.message}")
         }
     }
 
