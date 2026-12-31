@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.130 安装</title>
+<title>RadioApp v3.2.131 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,17 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.130</div>
+  <div class="version">v3.2.131</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.131</h3>
+    <ul>
+      <li>取消「往期节目只能选 10 年内」的历史限制，彻底放开历史下限：日期选择器不设下限，2010、2000、1970、1900 都能选到（只受系统日期选择器最小值限制）</li>
+      <li>历史限制点清理：v1.2.x 起日期选择器写过「10 年前 ~ 今天」的上下限，v3.1.59 已删掉该处；本版把「极早日期」整条链路的空数据/异常处理补齐，确保没有残留的历史侧拦截</li>
+      <li>只放历史那一头：「不能选未来日期」这类未来侧限制不新增、不收紧，维持现状</li>
+      <li>极早日期安全处理：远端没有排期时按空态展示空列表，不再弹「该日期暂无节目数据」这类请求错误；数据库按日期查询返回空而不抛异常</li>
+      <li>节假日/调休表覆盖 2016–2027，2016 年以前的日期自动回退为「仅按周几判定」，不阻断节目单加载、不误生成调休虚拟节目单</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.130</h3>
     <ul>
@@ -282,7 +292,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.130.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.131.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

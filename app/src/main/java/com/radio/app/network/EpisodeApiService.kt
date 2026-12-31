@@ -142,11 +142,10 @@ class EpisodeApiService private constructor() {
             try {
                 val episodes = fetchEpisodesByDateSync(stationId, dateStr)
                 if (episodes != null) {
-                    if (episodes.isEmpty()) {
-                        callback.onError("该日期暂无节目数据")
-                    } else {
-                        callback.onSuccess(episodes)
-                    }
+                    // v3.2.131: 历史日期下限彻底放开后，1900/1970 这类极早日期远端通常没有排期
+                    //（HTTP 非 200 → 空列表）。「没有数据」不再走错误通道，直接回空列表让页面
+                    // 按空态展示，避免弹出「该日期暂无节目数据」这类请求错误提示。
+                    callback.onSuccess(episodes)
                 } else {
                     callback.onError("获取节目失败")
                 }

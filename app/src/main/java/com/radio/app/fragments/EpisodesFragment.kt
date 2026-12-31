@@ -208,6 +208,10 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
     }
 
     // v3.1.59: 移除maxDate/minDate限制，允许选择任何日期（包括未来日期）
+    // v3.2.131: 历史下限彻底放开——不设置 datePicker.minDate，沿用平台最小值（1900-01-01），
+    // 用户可任意往前选（2010、2000、1970、1900 均可）；不设置 maxDate，只放历史那一头，
+    // 未来那一头维持 v3.1.59 的现状（不新增也不收紧）。
+    // 极早日期照常发起请求，远端无数据按空态展示（见 EpisodeApiService.getEpisodesByDate）。
     private fun showDatePickerDialog() {
         val year = selectedDate.get(Calendar.YEAR)
         val month = selectedDate.get(Calendar.MONTH)
@@ -220,6 +224,15 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
         }, year, month, day)
 
         // 不设置maxDate/minDate，允许选择任何日期
+        dialog.setOnShowListener {
+            // v3.2.131: 打一行实际可选范围，便于自查「历史侧没有被写死下限」
+            val boundFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            android.util.Log.d(
+                "EpisodesFragment",
+                "datePicker bounds min=${boundFormat.format(java.util.Date(dialog.datePicker.minDate))} " +
+                    "max=${boundFormat.format(java.util.Date(dialog.datePicker.maxDate))}"
+            )
+        }
         dialog.show()
     }
 
