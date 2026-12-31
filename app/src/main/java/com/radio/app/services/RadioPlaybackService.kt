@@ -1890,9 +1890,10 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
      *   只有已播过（文件播出时刻 <= 锚）才视为过期删除。
      *   旧逻辑用日历日期与今天比较，而本节目单按列表顺序播放、日期全为过去日期，
      *   导致未播放到的预缓存被整批误删（用户实测 12-28 21:09 一次误删 10 个/33MB）。
-     * 规则：只清理登记在 delay_play_cache.files 且不在 full_files 的半档。
+     * 规则：清理登记在 delay_play_cache.files 的延播缓存——半档与整档（full_files）一并纳入，
+     *   v3.2.124 起整档不再无条件跳过：已播过即删（旧版整档永不按日期清理，成为残留缺口）。
      * 跳过：当前正在播放的文件、正在延播的文件、下一档延播目标文件、
-     * 10 分钟内刚写入的文件、整档延播缓存（full_files）、文件名无播出时刻（解析失败）、
+     * 10 分钟内刚写入的文件、文件名无播出时刻（解析失败）、
      * 无播放锚点（currentEpisode 为空/无 startTime，保守保留）。
      * 不涉及容量上限逻辑、不改播放释放逻辑。
      */
@@ -1902,7 +1903,7 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val marked = prefs.getStringSet("files", emptySet())?.toMutableSet() ?: return
             if (marked.isEmpty()) return
             val markedCount = marked.size
-            val fullFiles = prefs.getStringSet("full_files", emptySet()) ?: emptySet<String>()
+            val fullFiles = prefs.getStringSet("full_files", emptySet())?.toMutableSet() ?: mutableSetOf()
             val dir = com.radio.app.RadioApplication.getEpisodesCacheDir(this@RadioPlaybackService)
             // v3.2.123: 播放日期锚 = 当前正在播放节目的播出时刻（毫秒时间戳）
             val anchorTs = currentEpisode?.startTime?.takeIf { it > 0L }
@@ -1923,8 +1924,8 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
             val now = System.currentTimeMillis()
             var scanned = 0
             var deleted = 0
+            var deletedFull = 0
             var deletedBytes = 0L
-            var skipFull = 0
             var skipCurrent = 0
             var skipNextTarget = 0
             var skipFresh = 0
@@ -1937,7 +1938,6 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 val f = File(dir, name)
                 if (!f.exists()) { skipMissing++; continue }
                 scanned++
-                if (fullFiles.contains(name)) { skipFull++; continue }
                 if (name == currentFile || name == activeDelayFile) { skipCurrent++; continue }
                 if (name == nextDelayFile) { skipNextTarget++; continue }
                 if (now - f.lastModified() < 10 * 60 * 1000L) { skipFresh++; continue }
@@ -1953,23 +1953,26 @@ class RadioPlaybackService : Service(), AudioManager.OnAudioFocusChangeListener 
                 if (f.delete()) {
                     deleted++
                     deletedBytes += size
-                    if (deletedDesc.size < 20) deletedDesc.add("$name[播出=${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(filePlayTs))}]")
+                    if (deletedDesc.size < 20) deletedDesc.add("$name[播出=${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(filePlayTs))}${if (fullFiles.contains(name)) ",整档延播" else ""}]")
                     marked.remove(name)
+                    // v3.2.124: 整档延播删除必须同步清 full_files，否则集合只增不减、名额统计失真
+                    if (fullFiles.remove(name)) deletedFull++
                 }
             }
             writePreCacheLog("DELAY-CLEAN: 过期基准=播放日期(文件名播出时刻 vs 当前播放锚点 $anchorDesc); " +
-                    "登记延播文件=$markedCount 个, 实际扫描=$scanned, 删除已播过半档=$deleted 个(释放 ${deletedBytes / 1024 / 1024}MB), " +
-                    "跳过明细(当前播放/延播=$skipCurrent, 下一延播目标=$skipNextTarget, 10分钟内=$skipFresh, 整档=$skipFull, " +
+                    "登记延播文件=$markedCount 个(其中整档=${fullFiles.size}), 实际扫描=$scanned, " +
+                    "删除已播过缓存=$deleted 个(含整档延播=$deletedFull, 释放 ${deletedBytes / 1024 / 1024}MB), " +
+                    "跳过明细(当前播放/延播=$skipCurrent, 下一延播目标=$skipNextTarget, 10分钟内=$skipFresh, " +
                     "解析失败=$skipNoDate, 未播到/无锚点=$skipNotExpired, 文件不存在=$skipMissing)")
             if (deletedDesc.isNotEmpty()) {
-                writePreCacheLog("DELAY-CLEAN: 已删除已播过半档 ${deletedDesc.joinToString(" | ")}")
+                writePreCacheLog("DELAY-CLEAN: 已删除已播过延播缓存 ${deletedDesc.joinToString(" | ")}")
             }
             if (noDateDesc.isNotEmpty()) {
                 writePreCacheLog("DELAY-CLEAN: 播出时刻解析失败(保留不删) ${noDateDesc.joinToString(" | ")}")
             }
             if (deleted > 0) {
-                prefs.edit().putStringSet("files", marked).apply()
-                writeServiceLog("notification", "DELAY-CLEAN: 已清理 $deleted 个已播过的延播半档缓存，释放 ${deletedBytes / 1024 / 1024}MB（锚点=$anchorDesc）")
+                prefs.edit().putStringSet("files", marked).putStringSet("full_files", fullFiles).apply()
+                writeServiceLog("notification", "DELAY-CLEAN: 已清理 $deleted 个已播过的延播缓存(含整档延播=$deletedFull)，释放 ${deletedBytes / 1024 / 1024}MB（锚点=$anchorDesc）")
                 // 缓存已删除，通知节目单把"缓存 5 分钟"恢复为未缓存
                 sendCacheStateChangedBroadcast()
             }

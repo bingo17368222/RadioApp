@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.125 安装</title>
+<title>RadioApp v3.2.126 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,16 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.125</div>
+  <div class="version">v3.2.126</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.126</h3>
+    <ul>
+      <li>修复整档延播缓存永不按日期清理的缺口：半档下载 3 次失败回退成的整档（如 0416 老杨说车 29MB 完整版）此前被过期清理无条件跳过，只参与容量淘汰、过期后一直残留</li>
+      <li>整档延播纳入播放日期过期清理：已播过才删除，并同步清除 full_files 标记（防止集合只增不减导致名额统计失真、遮蔽同名半档徽标）</li>
+      <li>未播到的整档与半档同样受保护：当前播放/延播中/下一延播目标/10 分钟内写入的一律保留，无播放锚点保守全留</li>
+      <li>清理日志新增整档统计：登记总数含整档数、删除数含整档数，便于核对</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.125</h3>
     <ul>
@@ -228,7 +237,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.125.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.126.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>
