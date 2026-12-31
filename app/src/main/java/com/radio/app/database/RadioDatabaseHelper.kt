@@ -44,7 +44,7 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
 
     companion object {
         private const val DATABASE_NAME = "radio_app.db"
-        private const val DATABASE_VERSION = 23
+        private const val DATABASE_VERSION = 24
         private const val TABLE_PLAY_PROGRESS = "play_progress"
         private const val TABLE_TRANSCRIPTS = "transcripts"
         private const val TABLE_DISLIKED_EPISODES = "disliked_episodes"
@@ -82,6 +82,34 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                 "created_at INTEGER NOT NULL, " +
                 "episode_date TEXT, " +
                 "deleted INTEGER DEFAULT 0)"
+
+        // v3.2.126: 小节目正式表（长按菜单标注/管理页维护；segment_annotations 保留只读兼容，不再写入新数据）。
+        // 字段说明：episode_id 所属节目；program_key 栏目@档位；station_id 电台；
+        // start_ms/end_ms 起止毫秒（end_ms 可空=单点）；anchor start/end/both；
+        // name 小节目名称；source manual/auto；fingerprint_id 关联指纹；feat_json 标注时声学特征；
+        // episode_date 播出日期（模板学习按日期计数用）；slot 档位 HH:00；template_state 预留学习状态
+        // （0 未标注 1 可作模板 2 已用于学习）；deleted 软删除；created_at/updated_at 毫秒时间戳。
+        private const val TABLE_MINI_PROGRAMS = "mini_programs"
+        private const val CREATE_TABLE_MINI_PROGRAMS =
+            "CREATE TABLE IF NOT EXISTS $TABLE_MINI_PROGRAMS (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "episode_id TEXT NOT NULL, " +
+                "program_key TEXT DEFAULT '', " +
+                "station_id TEXT DEFAULT '', " +
+                "start_ms INTEGER NOT NULL DEFAULT 0, " +
+                "end_ms INTEGER, " +
+                "anchor TEXT NOT NULL DEFAULT 'both', " +
+                "name TEXT NOT NULL DEFAULT '', " +
+                "source TEXT NOT NULL DEFAULT 'manual', " +
+                "fingerprint_id INTEGER DEFAULT 0, " +
+                "feat_json TEXT DEFAULT '', " +
+                "conf TEXT DEFAULT '', " +
+                "episode_date TEXT, " +
+                "slot TEXT DEFAULT '', " +
+                "template_state INTEGER DEFAULT 0, " +
+                "deleted INTEGER DEFAULT 0, " +
+                "created_at INTEGER NOT NULL, " +
+                "updated_at INTEGER NOT NULL)"
 
         // 观察池默认容量上限
         private const val OBSERVATION_POOL_MAX_CAPACITY = 1000
@@ -214,6 +242,10 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         // v3.2.111: 小节目边界人工标注表（片段列表长按菜单写入；end_ms 可空=单点标注）
         db.execSQL(CREATE_TABLE_SEGMENT_ANNOTATIONS)
         db.execSQL("CREATE INDEX idx_segment_annotations_episode ON $TABLE_SEGMENT_ANNOTATIONS(episode_id)")
+        // v3.2.126: 小节目正式表
+        db.execSQL(CREATE_TABLE_MINI_PROGRAMS)
+        db.execSQL("CREATE INDEX idx_mini_programs_episode ON $TABLE_MINI_PROGRAMS(episode_id)")
+        db.execSQL("CREATE INDEX idx_mini_programs_date ON $TABLE_MINI_PROGRAMS(episode_date)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -335,6 +367,13 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
                         "AND e.date IS NOT NULL AND e.date <> '')"
                 )
             } catch (_: Exception) {}
+        }
+        // v3.2.126: 小节目正式表。segment_annotations 原样保留（只读兼容），
+        // 历史标注由 migrateSegmentAnnotationsToMiniPrograms() 首启复制过来，不删不改旧表。
+        if (oldVersion < 24) {
+            db.execSQL(CREATE_TABLE_MINI_PROGRAMS)
+            try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_mini_programs_episode ON $TABLE_MINI_PROGRAMS(episode_id)") } catch (_: Exception) {}
+            try { db.execSQL("CREATE INDEX IF NOT EXISTS idx_mini_programs_date ON $TABLE_MINI_PROGRAMS(episode_date)") } catch (_: Exception) {}
         }
     }
 
@@ -2214,6 +2253,189 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
     }
 
     /** 读取某节目的全部有效标注（deleted=0，按时间点升序） */
+    // ===== v3.2.126 小节目 mini_programs =====
+
+    fun insertMiniProgram(p: MiniProgram): Long {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("episode_id", p.episodeId)
+            put("program_key", p.programKey)
+            put("station_id", p.stationId)
+            put("start_ms", p.startMs)
+            if (p.endMs == null) putNull("end_ms") else put("end_ms", p.endMs!!)
+            put("anchor", p.anchor)
+            put("name", p.name)
+            put("source", p.source)
+            put("fingerprint_id", p.fingerprintId)
+            put("feat_json", p.featJson)
+            put("conf", p.conf)
+            if (p.episodeDate.isNullOrBlank()) putNull("episode_date") else put("episode_date", p.episodeDate)
+            put("slot", p.slot)
+            put("template_state", p.templateState)
+            put("deleted", 0)
+            put("created_at", if (p.createdAt > 0) p.createdAt else now)
+            put("updated_at", now)
+        }
+        return try { db.insert(TABLE_MINI_PROGRAMS, null, cv) } catch (e: Exception) { -1L }
+    }
+
+    fun updateMiniProgram(p: MiniProgram): Boolean {
+        if (p.id <= 0) return false
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("start_ms", p.startMs)
+            if (p.endMs == null) putNull("end_ms") else put("end_ms", p.endMs!!)
+            put("anchor", p.anchor)
+            put("name", p.name)
+            if (p.episodeDate.isNullOrBlank()) putNull("episode_date") else put("episode_date", p.episodeDate)
+            put("slot", p.slot)
+            put("template_state", p.templateState)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try { db.update(TABLE_MINI_PROGRAMS, cv, "id=?", arrayOf(p.id.toString())) > 0 } catch (e: Exception) { false }
+    }
+
+    fun softDeleteMiniProgram(id: Long): Boolean {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("deleted", 1)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return try { db.update(TABLE_MINI_PROGRAMS, cv, "id=?", arrayOf(id.toString())) > 0 } catch (e: Exception) { false }
+    }
+
+    fun getMiniProgramById(id: Long): MiniProgram? =
+        queryMiniPrograms("id = ? AND deleted = 0", arrayOf(id.toString()), null).firstOrNull()
+
+    /** 某集的小节目（含单点标注），按起点升序 */
+    fun getMiniPrograms(episodeId: String): List<MiniProgram> =
+        queryMiniPrograms("episode_id = ? AND deleted = 0", arrayOf(episodeId), "start_ms ASC")
+
+    /** 管理页搜索：关键词匹配名称/节目id/栏目标识，source=all/null 不过滤 */
+    fun searchMiniPrograms(keyword: String, source: String?): List<MiniProgram> {
+        val where = StringBuilder("deleted = 0")
+        val args = mutableListOf<String>()
+        if (keyword.isNotBlank()) {
+            where.append(" AND (name LIKE ? OR episode_id LIKE ? OR program_key LIKE ?)")
+            val k = "%$keyword%"
+            args += k; args += k; args += k
+        }
+        if (!source.isNullOrBlank() && source != "all") {
+            where.append(" AND source = ?")
+            args += source
+        }
+        return queryMiniPrograms(where.toString(), args.toTypedArray(), "updated_at DESC")
+    }
+
+    fun countMiniPrograms(): Int {
+        val db = readableDatabase
+        return try {
+            db.rawQuery("SELECT COUNT(*) FROM $TABLE_MINI_PROGRAMS WHERE deleted = 0", null).use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+        } catch (e: Exception) { 0 }
+    }
+
+    /** 删除该片段对应的小节目（按起点+终点匹配，端点容差 1ms） */
+    fun softDeleteMiniProgramsBySegment(episodeId: String, startMs: Long, endMs: Long?): Int {
+        val targets = getMiniPrograms(episodeId).filter {
+            it.startMs == startMs && (it.endMs == null || endMs == null || it.endMs == endMs)
+        }
+        var n = 0
+        for (t in targets) if (softDeleteMiniProgram(t.id)) n++
+        return n
+    }
+
+    private fun queryMiniPrograms(where: String, args: Array<String>, order: String?): List<MiniProgram> {
+        val db = readableDatabase
+        val out = mutableListOf<MiniProgram>()
+        val sql = "SELECT * FROM $TABLE_MINI_PROGRAMS WHERE $where" + (order?.let { " ORDER BY $it" } ?: "")
+        try {
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    out += MiniProgram(
+                        id = c.getLong(c.getColumnIndexOrThrow("id")),
+                        episodeId = c.getString(c.getColumnIndexOrThrow("episode_id")) ?: "",
+                        programKey = c.getString(c.getColumnIndexOrThrow("program_key")) ?: "",
+                        stationId = c.getString(c.getColumnIndexOrThrow("station_id")) ?: "",
+                        startMs = c.getLong(c.getColumnIndexOrThrow("start_ms")),
+                        endMs = if (c.isNull(c.getColumnIndexOrThrow("end_ms"))) null else c.getLong(c.getColumnIndexOrThrow("end_ms")),
+                        anchor = c.getString(c.getColumnIndexOrThrow("anchor")) ?: "both",
+                        name = c.getString(c.getColumnIndexOrThrow("name")) ?: "",
+                        source = c.getString(c.getColumnIndexOrThrow("source")) ?: "manual",
+                        fingerprintId = c.getLong(c.getColumnIndexOrThrow("fingerprint_id")),
+                        featJson = c.getString(c.getColumnIndexOrThrow("feat_json")) ?: "",
+                        conf = c.getString(c.getColumnIndexOrThrow("conf")) ?: "",
+                        episodeDate = c.getString(c.getColumnIndexOrThrow("episode_date")),
+                        slot = c.getString(c.getColumnIndexOrThrow("slot")) ?: "",
+                        templateState = c.getInt(c.getColumnIndexOrThrow("template_state")),
+                        createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+                        updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at"))
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("RadioDatabaseHelper", "queryMiniPrograms failed: ${e.message}")
+        }
+        return out
+    }
+
+    /**
+     * v3.2.126: 把 segment_annotations 的历史标注复制进 mini_programs（幂等，重复启动不会重复插入）。
+     * 旧表只读保留，不删除、不改写；按 episode_id + start_ms + anchor 去重。
+     * 名称自动生成：栏目（或节目id）+ 起止时间。返回本次新迁移条数。
+     */
+    fun migrateSegmentAnnotationsToMiniPrograms(): Int {
+        val db = writableDatabase
+        var n = 0
+        val sql = "SELECT a.episode_id, a.program_key, a.start_ms, a.end_ms, a.anchor, a.fingerprint_id, " +
+            "a.feat_json, a.conf, a.episode_date, a.created_at, e.station_id, e.title " +
+            "FROM $TABLE_SEGMENT_ANNOTATIONS a LEFT JOIN $TABLE_EPISODE_INFO e ON e.episode_id = a.episode_id " +
+            "WHERE a.deleted = 0 AND NOT EXISTS (SELECT 1 FROM $TABLE_MINI_PROGRAMS m WHERE m.episode_id = a.episode_id " +
+            "AND m.start_ms = a.start_ms AND m.anchor = a.anchor AND m.deleted = 0)"
+        try {
+            db.beginTransaction()
+            db.rawQuery(sql, null).use { c ->
+                while (c.moveToNext()) {
+                    val start = c.getLong(2)
+                    val end = if (c.isNull(3)) null else c.getLong(3)
+                    val anchor = c.getString(4) ?: "start"
+                    val programKey = c.getString(1) ?: ""
+                    val title = c.getString(11) ?: ""
+                    val base = if (title.isNotBlank()) title else if (programKey.isNotBlank()) programKey else c.getString(0) ?: ""
+                    val now = System.currentTimeMillis()
+                    val cv = ContentValues().apply {
+                        put("episode_id", c.getString(0))
+                        put("program_key", programKey)
+                        put("station_id", c.getString(10) ?: "")
+                        put("start_ms", start)
+                        if (end == null) putNull("end_ms") else put("end_ms", end)
+                        put("anchor", anchor)
+                        put("name", com.radio.app.utils.MiniProgramFormat.autoName(base, anchor, start, end))
+                        put("source", "manual")
+                        put("fingerprint_id", c.getLong(5))
+                        put("feat_json", c.getString(6) ?: "")
+                        put("conf", c.getString(7) ?: "")
+                        if (c.isNull(8)) putNull("episode_date") else put("episode_date", c.getString(8))
+                        put("slot", "")
+                        put("template_state", 0)
+                        put("deleted", 0)
+                        put("created_at", c.getLong(9))
+                        put("updated_at", now)
+                    }
+                    if (db.insert(TABLE_MINI_PROGRAMS, null, cv) > 0) n++
+                }
+            }
+            db.setTransactionSuccessful()
+        } catch (e: Exception) {
+            android.util.Log.w("RadioDatabaseHelper", "migrate segment_annotations failed: ${e.message}")
+        } finally {
+            try { db.endTransaction() } catch (_: Exception) {}
+        }
+        return n
+    }
+
     fun getSegmentAnnotations(episodeId: String): List<SegmentAnnotation> {
         val out = mutableListOf<SegmentAnnotation>()
         try {
@@ -2352,4 +2574,26 @@ data class SegmentAnnotation(
     // v3.2.116: 节目播出日期（YYYY-MM-DD，来自 episode_info.date）；null=未知（不要用 created_at 代替）
     val episodeDate: String? = null,
     val deleted: Boolean = false   // 软删除
+)
+
+// v3.2.126: 小节目正式数据（替代 segment_annotations 写入路径；旧表只读兼容）。
+// templateState/slot/episodeDate/programKey 为将来的模板学习预留：按栏目+档位聚合，按播出日期计数。
+data class MiniProgram(
+    val id: Long = 0,
+    val episodeId: String = "",
+    val programKey: String = "",
+    val stationId: String = "",
+    val startMs: Long = 0,
+    val endMs: Long? = null,
+    val anchor: String = "both",
+    val name: String = "",
+    val source: String = "manual",
+    val fingerprintId: Long = 0,
+    val featJson: String = "",
+    val conf: String = "",
+    val episodeDate: String? = null,
+    val slot: String = "",
+    val templateState: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
 )

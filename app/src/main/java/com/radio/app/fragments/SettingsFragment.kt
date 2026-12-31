@@ -569,6 +569,10 @@ class SettingsFragment : Fragment() {
         binding.tvKeywordSettings.setOnClickListener {
             startActivity(Intent(requireContext(), KeywordSettingsActivity::class.java))
         }
+        // v3.2.126: 小节目管理入口（形态对齐音频指纹管理）
+        binding.tvMiniProgramManagement.setOnClickListener {
+            startActivity(Intent(requireContext(), com.radio.app.activities.MiniProgramManagementActivity::class.java))
+        }
         binding.tvAbout.setOnClickListener {
             showAboutDialog()
         }

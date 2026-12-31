@@ -178,6 +178,16 @@ class RadioApplication : Application() {
             logVersionPrefs.edit().putString("last_log_version", currentVersionName).apply()
         }
         writeVersionMarkers(this, currentVersionName)
+        // v3.2.126: 把 segment_annotations 历史标注复制进 mini_programs 正式表（幂等；旧表只读保留）
+        Thread {
+            try {
+                val n = com.radio.app.database.RadioDatabaseHelper.getInstance(this)
+                    .migrateSegmentAnnotationsToMiniPrograms()
+                if (n > 0) android.util.Log.i("RadioApplication", "小节目迁移: segment_annotations → mini_programs 新增 $n 条")
+            } catch (e: Throwable) {
+                android.util.Log.w("RadioApplication", "小节目迁移失败: ${e.message}")
+            }
+        }.start()
         // Warm up log dir
         getLogDir(this)
         // v3.1.161: 应用启动时保存当前logcat快照，用于崩溃后排查

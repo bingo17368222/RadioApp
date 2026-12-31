@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.126 安装</title>
+<title>RadioApp v3.2.127 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,18 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.126</div>
+  <div class="version">v3.2.127</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.127</h3>
+    <ul>
+      <li>新增小节目界面：片段列表长按「标记为小节目开头 / 结尾 / 完整小节目」不再直接写标注，而是弹出同一个界面，类型由所点菜单项带入（开头只显示开头时间，结尾只显示结尾时间，完整显示两端）</li>
+      <li>默认起止取当前分段起止，起止时间可手改，格式 mm:ss.mmm（分:秒.毫秒），也可直接填毫秒；名称按「节目名 + 起止时间」自动生成，允许修改</li>
+      <li>新建小节目正式表 mini_programs（所属节目、起止毫秒、类型/锚点、名称、来源手动/自动、创建与修改时间、关联指纹、软删除），并为模板学习预留栏目档位、播出日期、栏目标识、模板状态字段</li>
+      <li>segment_annotations 历史标注不丢：首次启动后台一次性复制进新表（幂等去重），旧表只读保留；「删除小节目标记」同步软删新表记录并刷新片段状态</li>
+      <li>设置页新增「小节目管理」入口，形态对齐音频指纹管理：列表、搜索、来源筛选（全部/手动/自动）、查看起止与名称、编辑、删除</li>
+      <li>小节目入口不做播放页底部按钮；全部从长按菜单进入，避免切换片段时自动跳回片段位置</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.126</h3>
     <ul>
@@ -237,7 +248,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.126.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.127.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

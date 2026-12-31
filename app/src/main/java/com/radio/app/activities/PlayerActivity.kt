@@ -2116,15 +2116,63 @@ class PlayerActivity : AppCompatActivity() {
                         val simPart = if (segment.hitSim > 0) " 相似度${segment.hitSim}%" else ""
                         Toast.makeText(this, "去重key已复制${simPart}，可到指纹管理搜索试听", Toast.LENGTH_SHORT).show()
                     }
-                    "标记为小节目开头" -> addProgramBoundaryAnnotation(segment, "start", "menu_start")
-                    "标记为小节目结尾" -> addProgramBoundaryAnnotation(segment, "end", "menu_end")
-                    "标记为完整小节目" -> addProgramBoundaryAnnotation(segment, "both", "menu_full")
+                    "标记为小节目开头" -> openMiniProgramEditor(segment, "start")
+                    "标记为小节目结尾" -> openMiniProgramEditor(segment, "end")
+                    "标记为完整小节目" -> openMiniProgramEditor(segment, "both")
                     "删除小节目标记" -> confirmDeleteProgramBoundaryAnnotations(segment)
                 }
                 dialog.dismiss()
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /**
+     * v3.2.126: 打开小节目界面（不再直接写标注）。
+     * 默认起止取当前分段起止，类型由长按项带入（start/end/both），名称自动生成后可改；
+     * 写入 mini_programs 正式表，保存后刷新片段列表状态。
+     */
+    private fun openMiniProgramEditor(segment: VoiceSegment, anchor: String) {
+        val episode = currentEpisode
+        if (episode?.id.isNullOrBlank()) {
+            Toast.makeText(this, "无法获取节目ID，未打开小节目界面", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ep = episode!!
+        val start = segment.start
+        val end = segment.end
+        val programKey = buildProgramAnnotationKey(ep)
+        val slot = programKey.substringAfter("@", "")
+        val episodeDate = ep.broadcastAt.substringBefore("T").take(10).takeIf { it.isNotBlank() }
+        val fingerprintId = try {
+            RadioDatabaseHelper.getInstance(this).findFingerprintIdByDedupKey(segment.hitKey)
+        } catch (e: Exception) {
+            0L
+        }
+        val base = ep.programName?.takeIf { it.isNotBlank() } ?: ep.title
+        val draft = com.radio.app.database.MiniProgram(
+            episodeId = ep.id,
+            programKey = programKey,
+            stationId = ep.stationId,
+            startMs = start,
+            endMs = end,
+            anchor = anchor,
+            name = com.radio.app.utils.MiniProgramFormat.autoName(base, anchor, start, end),
+            source = "manual",
+            fingerprintId = fingerprintId,
+            episodeDate = episodeDate,
+            slot = slot
+        )
+        com.radio.app.utils.MiniProgramEditor.show(this, draft) { ok, name ->
+            if (ok) {
+                segmentAdapter?.notifyDataSetChanged()
+                ProgramBoundaryDetector.log(
+                    this,
+                    "小节目写入: episode=${ep.id} anchor=$anchor 起点=${start}ms 终点=${if (anchor == "start") "无" else "${end}ms"} " +
+                        "名称=$name programKey=$programKey episodeDate=${episodeDate ?: "未知"} for episode=${ep.id}"
+                )
+            }
+        }
     }
 
     /**
@@ -2247,17 +2295,21 @@ class PlayerActivity : AppCompatActivity() {
                 for (annotation in targets) {
                     if (db.softDeleteSegmentAnnotation(annotation.id)) deletedCount++
                 }
+                // v3.2.126: 同步软删正式表记录，删除后片段徽标/入口状态立即刷新
+                val miniDeleted = db.softDeleteMiniProgramsBySegment(episodeId, segment.start, segment.end)
                 ProgramBoundaryDetector.log(
                     this,
                     "标注删除: episode=$episodeId 片段=${segment.start}-${segment.end}ms 命中=${targets.size} " +
                         "已删=$deletedCount ids=${targets.joinToString(",") { it.id.toString() }}"
                 )
                 runOnUiThread {
+                    segmentAdapter?.notifyDataSetChanged()
                     if (_binding == null) return@runOnUiThread
                     when {
-                        targets.isEmpty() -> Toast.makeText(this, "该片段没有小节目标记", Toast.LENGTH_SHORT).show()
-                        deletedCount == targets.size -> Toast.makeText(this, "已删除该片段的 $deletedCount 条小节目标记", Toast.LENGTH_LONG).show()
-                        deletedCount > 0 -> Toast.makeText(this, "已删除 $deletedCount/${targets.size} 条小节目标记", Toast.LENGTH_LONG).show()
+                        targets.isEmpty() && miniDeleted == 0 -> Toast.makeText(this, "该片段没有小节目标记", Toast.LENGTH_SHORT).show()
+                        deletedCount == targets.size && miniDeleted > 0 -> Toast.makeText(this, "已删除该片段的 $deletedCount 条小节目标记（含小节目 $miniDeleted 条）", Toast.LENGTH_LONG).show()
+                        deletedCount > 0 -> Toast.makeText(this, "已删除 $deletedCount/${targets.size} 条小节目标记，小节目 $miniDeleted 条", Toast.LENGTH_LONG).show()
+                        miniDeleted > 0 -> Toast.makeText(this, "已删除该片段的小节目 $miniDeleted 条", Toast.LENGTH_LONG).show()
                         else -> Toast.makeText(this, "小节目标记删除失败", Toast.LENGTH_SHORT).show()
                     }
                 }

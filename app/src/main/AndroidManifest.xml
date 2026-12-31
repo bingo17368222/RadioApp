@@ -118,6 +118,11 @@
             android:exported="false"
             android:parentActivityName=".activities.KeywordSettingsActivity" />
 
+        <activity
+            android:name=".activities.MiniProgramManagementActivity"
+            android:exported="false"
+            android:parentActivityName=".activities.MainActivity" />
+
         <service
             android:name=".services.RadioPlaybackService"
             android:exported="false"
