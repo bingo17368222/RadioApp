@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RadioApp v3.2.129 安装</title>
+<title>RadioApp v3.2.130 安装</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -95,7 +95,17 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
 <div class="card">
   <div class="logo">📻</div>
   <h1>RadioApp</h1>
-  <div class="version">v3.2.129</div>
+  <div class="version">v3.2.130</div>
+  <div class="changelog">
+    <h3>更新内容 v3.2.130</h3>
+    <ul>
+      <li>修复普通工作日被误判「调休虚拟」并整日生成虚拟节目单（2026-04-20 周一现场）：虚拟化触发门限由「缺失边界 ≥ 2 条」改为「缺失边界占模板边界总数 ≥ 50%」，只差一档正常调档不再整日虚拟化</li>
+      <li>根因：旧口径起止各记一次，模板档位起止两分钟都缺失就凑满 2 条；模板取「最近一个工作日」，周一恒取到上周五，周五比周一到周四多一档只在周五播出的节目，于是每个周一必然被判 2/20 缺失并整日虚拟化</li>
+      <li>同一档位已有真实节目时不再叠加虚拟条目：起止同档（容差 5 分钟）判定为已覆盖，标题、时长、缓存一律以真实条目为准，只有真实数据没有覆盖的档位才虚拟化</li>
+      <li>新增存量清理：判定不再成立的日子，展示前剔除并删除旧版本写入数据库的虚拟条目与本地映射（含 Database 清理），普通周一不再出现「普通条目 + 调休虚拟条目」两条并存</li>
+      <li>虚拟节目单日志补充缺失占比与缺失分钟明细，便于核对是哪一档对不上</li>
+    </ul>
+  </div>
   <div class="changelog">
     <h3>更新内容 v3.2.129</h3>
     <ul>
@@ -272,7 +282,7 @@ h1 { font-size: 24px; color: #333; margin-bottom: 8px; }
       <li>延播中「下一段」=结束延播接下一档，「上一段」=回到这 5 分钟开头；网络不稳可关闭「只下载前 5 分钟」改用整档</li>
     </ul>
   </div>
-  <a href="RadioApp-v3.2.129.apk" class="download-btn" download>📥 下载安装</a>
+  <a href="RadioApp-v3.2.130.apk" class="download-btn" download>📥 下载安装</a>
   <div class="file-info">32.5 MB · arm64-v8a · Android 7.0+</div>
   <div class="note">请先开启「允许安装未知来源应用」权限</div>
 </div>

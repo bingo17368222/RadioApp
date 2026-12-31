@@ -517,9 +517,13 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                             dbHelper.deleteCoveredFakeEpisodes(stationId, dateStr, realForClean)
                         } catch (_: Exception) {}
                         val filtered = dbHelper.filterCoveredFakeEpisodes(cached)
+                        // v3.2.130-fix: DB 里可能残留旧版本写下的「调休虚拟」条目（如 2026-04-20 普通周一），
+                        // 展示前按修正后的规则剔除（该日不该虚拟化→全部剔除；确实要虚拟化→只留真实未覆盖的档位）。
+                        val shown = com.radio.app.utils.VirtualSchedule.filterStaleVirtual(
+                            requireContext(), stationId, dateStr, filtered)
                         mainHandler.post {
                             episodes.clear()
-                            episodes.addAll(filtered)
+                            episodes.addAll(shown)
                             adapter?.notifyDataSetChanged()
                             progressBar?.visibility = View.GONE
                         }
@@ -582,9 +586,12 @@ class EpisodesFragment : Fragment(), EpisodeAdapter.OnEpisodeClickListener {
                                 // v3.2.29-fix: 刷新失败回退 DB 时同样过滤被覆盖的占位残留
                                 val cached = dbHelper.filterCoveredFakeEpisodes(
                                     dbHelper.getEpisodesByDateAndStation(stationId, dateStr))
-                                if (cached.isNotEmpty()) {
+                                // v3.2.130-fix: DB 回退展示同样剔除不该存在的虚拟条目
+                                val shown = com.radio.app.utils.VirtualSchedule.filterStaleVirtual(
+                                    requireContext(), stationId, dateStr, cached)
+                                if (shown.isNotEmpty()) {
                                     episodes.clear()
-                                    episodes.addAll(cached)
+                                    episodes.addAll(shown)
                                     adapter?.notifyDataSetChanged()
                                 } else {
                                     Toast.makeText(context, error, Toast.LENGTH_SHORT).show()

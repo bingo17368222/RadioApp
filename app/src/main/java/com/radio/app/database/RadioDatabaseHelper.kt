@@ -1170,6 +1170,27 @@ class RadioDatabaseHelper private constructor(context: Context) : SQLiteOpenHelp
         } catch (_: Exception) { 0 }
     }
 
+    // v3.2.130: 删除某电台某日残留的调休虚拟条目（episode_id 以 virt- 开头），返回删除行数。
+    // 用于"该日判定不再成立"时清掉旧版本写进 episode_info 的虚拟条目（只删虚拟，不动真实条目）。
+    fun deleteVirtualEpisodesByStationDate(stationId: String, date: String): Int {
+        return try {
+            writableDatabase.delete(
+                TABLE_EPISODE_INFO,
+                "station_id = ? AND date = ? AND episode_id LIKE 'virt-%'",
+                arrayOf(stationId, date)
+            )
+        } catch (_: Exception) { 0 }
+    }
+
+    // v3.2.130: 按 episode_id 批量删除（展示前剔除被真实条目覆盖的虚拟条目时使用）。
+    fun deleteEpisodeInfosByIds(ids: List<String>): Int {
+        if (ids.isEmpty()) return 0
+        return try {
+            val placeholders = ids.joinToString(",") { "?" }
+            writableDatabase.delete(TABLE_EPISODE_INFO, "episode_id IN ($placeholders)", ids.toTypedArray())
+        } catch (_: Exception) { 0 }
+    }
+
     fun getEpisodeInfo(episodeId: String): Episode? {
         try {
             val db = readableDatabase
